@@ -2870,3 +2870,11 @@ Playwright의 문구 기대값을 갱신하고 지정 버튼·단위 확인·결
 - 가지를 `origin/main` `f873c2e`(#139 카탈로그 수집기, 공간맞춤 파일과 겹치지 않음) 위로 rebase했다.
 - 검증(측정함): typecheck·lint 통과, `npm test` **550 passed / 62 files**(rebase로 catalog-server 시험이 더해짐), Chromium `space-fit.spec.ts` **26 passed**. 실 R2 번들·운영 빌드, 60×40×40cm, 기본 여유 틈: 320/390/1440 × light/dark와 입력·열린 `더 고르기`에서 axe 위반 0, 가로 넘침 0. 요약 `이 자리에 맞는 수납함 337개를 찾았어요`. 스크린샷: `/workspace/shots/zari-spacefit-ui/simple-pr/`.
 - 남김: push 후 PR 생성, `#137`·`#138` 닫기, 준태님 머지·배포 승인, 비작성자 exact-HEAD review.
+
+## 2026-12-21 카탈로그 크롤러 근거 검증과 게시 통제
+
+- R-01·02·03·07은 숫자 범위와 명시 단위, 전체 옵션명, 외경 근거와 AI 축별 값을 확인하고 복수 후보를 보류한다. R-08은 구매 UI 문구와 그 문구로 자동 생성한 기존 수량만 제외하고 수동 확인값을 유지한다.
+- R-04·17·22는 공개 번들 메타데이터와 Rust 검증, 게시 직전 기준 재확인, 게시 후 ID·해시 대조를 적용했다. 결과가 불명확하면 `verification_pending`과 `publish-pending.json`으로 다음 실행을 막는다. 정상 dry run은 0으로 종료한다.
+- R-05·15·16은 실행별 0700 임시 경로, STOP·비정상 종료 전파, OCR 완료 상태와 재처리 목록을 적용했다. R-18은 기존 루트 타입 검사와 린트가 서버·봇을 모두 포함하도록 하고 회귀 시험을 추가했다.
+- 로컬에서 `npm run typecheck`, `npm run lint`, 서버 시험 87개와 봇 정적 시험 16개, 셸·Python 구문 검사가 통과했다. 모의 HTTP와 로컬 Rust WASM으로 기존 번들을 검증했다. `npm test`는 620개 통과, 7개 실패했다. 오프라인 Cargo 캐시에 `schemars`가 없어 네이티브 번들 도구 빌드가 막혔다. 기존 HEAD에서도 bundle-flow 6개와 deepseek 1개가 동일하게 실패했다.
+- 다음 검증은 네이티브 도구 또는 잠긴 의존성이 준비된 환경에서 전체 시험을 다시 실행하는 것이다. 실사이트 수집, 외부 AI·R2 호출, 운영 계정·배포 변경은 하지 않았다.

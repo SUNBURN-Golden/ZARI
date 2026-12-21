@@ -84,6 +84,13 @@ describe('repository holds no secret, account id or R2 URL', () => {
 describe('no new dependency', () => {
   const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
   const web = JSON.parse(readFileSync(join(REPO, 'apps/web/package.json'), 'utf8'));
+  it('keeps both crawler tools in the root typecheck and lint commands', () => {
+    const config = JSON.parse(readFileSync(join(REPO, 'tsconfig.json'), 'utf8'));
+    for (const dir of ['tools/catalog-crawler-bot', 'tools/catalog-crawler-server']) {
+      expect(config.include).toContain(dir);
+      expect(pkg.scripts.lint.split(/\s+/)).toContain(dir);
+    }
+  });
   it('the repository root declares no runtime dependency and no new dev dependency', () => {
     expect(pkg.dependencies).toBeUndefined();
     expect(Object.keys(pkg.devDependencies).sort()).toEqual([

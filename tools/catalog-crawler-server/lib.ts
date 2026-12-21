@@ -5,74 +5,139 @@
 export interface Dims { rawText: string; width: string; depth: string; height: string; unit: 'cm' | 'mm'; confidence: 'low' }
 export interface Pack { value: number; basis: 'confirmed' | 'reference'; evidence: string }
 
-const NUM = '(\\d{1,3}(?:[.,]\\d{1,2})?)';
+const NUM = '(\\d+(?:[.,]\\d+)?)';
 const SEP = '\\s*[xX×*✕]\\s*';
-// Official name / option line: "26 X 10 X 9 cm", "약24x32x12 cm".
-const NAME_TRIPLE = /(?:약\s*)?(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*(cm|mm)\b/i;
-const OCR_TRIPLE = new RegExp(`${NUM}${SEP}${NUM}${SEP}${NUM}\\s*(cm|mm|㎝|㎜|c\\s?m|m\\s?m)?`, 'i');
-const OUTER = /(외부\s*크기|외경|제품\s*크기|상품\s*크기|본체\s*크기|사이즈|크기|규격|치수)/;
-const INNER = /(서랍\s*크기|내부|내경|내측|안쪽|포장|박스\s*크기|칸\s*크기)/;
+const UNIT = '(c\\s?m|m\\s?m|㎝|㎜)(?![a-z0-9])';
+// Match the entire number before validating its range. Count even unitless
+// candidates so a second size cannot silently disappear from an option list.
+const TRIPLE = new RegExp(`(?<![a-z0-9.,+−-])${NUM}${SEP}${NUM}${SEP}${NUM}(?:\\s*${UNIT})?`, 'gi');
+const AXIS = `\\s*[:：]?\\s*${NUM}(?:\\s*${UNIT})?`;
+const LABELLED = new RegExp(`(?:가로|폭)${AXIS}[\\s,/]*(?:세로|깊이)${AXIS}[\\s,/]*높이${AXIS}`, 'gi');
+const OUTER = /(?:(?:외부|제품|상품|본체|전체)?(?:크기|사이즈|치수|규격)|외경)$/;
+const INNER = /(서랍\s*크기|내부|내경|내측|안쪽|포장|패키지|배송|박스\s*크기|칸\s*크기)/;
+const TILE_MARKER = /^--- tile \d+ y=\d+$/;
+const IMAGE_MARKER = /^=== img \d+$/;
 const REVIEW = /요|다\.|ㅎ|ㅠ|!|별점|리뷰|구매|샀/;
+const compact = (s: string) => s.replace(/[\s()[\]（）:：]/g, '');
+const unitOf = (unit: string) => compact(unit.normalize('NFKC')).toLowerCase();
 
-const dims = (raw: string, w: string, d: string, h: string, unit: string): Dims => ({
-  rawText: raw.trim().slice(0, 120), width: w.replace(',', '.'), depth: d.replace(',', '.'), height: h.replace(',', '.'),
-  unit: /mm|㎜|m\s?m/i.test(unit) ? 'mm' : 'cm', confidence: 'low',
-});
+function readSize(match: RegExpMatchArray, ocr: boolean): Dims | null {
+  const [raw, w, d, h, u] = match;
+  if (!w || !d || !h || !u) return null;
+  if (![w, d, h].every((v) => /^\d{1,4}(?:[.,]\d{1,2})?$/.test(v) && Number(v.replace(',', '.')) > 0)) return null;
+  const unit = unitOf(u);
+  if (unit !== 'mm' && unit !== 'cm') return null;
+  return {
+    rawText: `${ocr ? '[image-OCR] ' : ''}${raw}`.slice(0, 120),
+    width: w.replace(',', '.'), depth: d.replace(',', '.'), height: h.replace(',', '.'), unit, confidence: 'low',
+  };
+}
 
 /** Unlabelled triples in Daiso names/option labels are W x D x H (listing order). */
 export function dimsFromPageText(name: string, pageText: string): { dims: Dims; how: string } | null {
-  const m = NAME_TRIPLE.exec(name);
-  if (m) return { dims: dims(m[0], m[1]!, m[2]!, m[3]!, m[4]!), how: 'name' };
-  const core = name.replace(/\s+\S*\d+\s*(호|L)\b.*$/, '').slice(0, 6).replace(/\s/g, '');
-  if (!core) return null;
-  for (const line of pageText.split(/\n+/).map((s) => s.trim()).filter((s) => s.length <= 60 && !REVIEW.test(s))) {
-    const mm = NAME_TRIPLE.exec(line);
-    if (mm && line.replace(/\s/g, '').includes(core)) return { dims: dims(mm[0], mm[1]!, mm[2]!, mm[3]!, mm[4]!), how: 'option' };
+  const named = [...name.matchAll(TRIPLE)];
+  if (named[0]) {
+    if (named.length > 1 || INNER.test(compact(name)) || name.search(LABELLED) >= 0 ||
+        /\d\s+$/.test(name.slice(0, named[0].index)) ||
+        /^\s*[xX×*✕]\s*\d/.test(name.slice(named[0].index! + named[0][0].length))) return null;
+    const dims = readSize(named[0], false);
+    return dims ? { dims, how: 'name' } : null;
   }
-  return null;
+  const product = compact(name);
+  if (!product) return null;
+  let option: Dims | null = null;
+  for (const line of pageText.split(/\n+/)) {
+    if (line.length > 60 || REVIEW.test(line) || INNER.test(compact(line))) continue;
+    const matches = [...line.matchAll(TRIPLE)];
+    if (!matches[0]) continue;
+    // Keep the entire identifier, including model, option number and capacity.
+    const prefix = compact(line.slice(0, matches[0].index)).replace(/약$/, '');
+    if (prefix !== product) continue;
+    if (option || matches.length !== 1 || compact(line.slice(matches[0].index! + matches[0][0].length))) return null;
+    option = readSize(matches[0], false);
+    if (!option) return null;
+  }
+  return option ? { dims: option, how: 'option' } : null;
 }
 
-/** OCR / detail text: labelled outer-size line first, then any non-inner triple. `ambiguous` asks for the LLM. */
-export function dimsFromOcrText(text: string): { dims: Dims | null; ambiguous: boolean; snippet: string } {
-  const lines = text.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-  let hit: Dims | null = null;
-  for (const pass of [0, 1]) {
-    for (const l of lines) {
-      if (INNER.test(l) || (pass === 0 && !OUTER.test(l))) continue;
-      const m = OCR_TRIPLE.exec(l);
-      if (m) { hit = dims(`[image-OCR] ${m[0]}`, m[1]!, m[2]!, m[3]!, m[4] ?? 'cm'); break; }
+/** Require one source line, including its label, even if the model quotes only its numbers. */
+function ocrEvidence(text: string, name: string) {
+  let hit: { dims: Dims; line: string; raw: string; labelled: boolean } | null = null;
+  const lines = text.split(/\n+/).map((s) => s.trim()).filter((s) => s && !TILE_MARKER.test(s));
+  for (const [i, line] of lines.entries()) {
+    if (INNER.test(compact(line))) continue;
+    const triples = [...line.matchAll(TRIPLE)];
+    const labelled = [...line.matchAll(LABELLED)];
+    const match = triples[0] ?? labelled[0];
+    if (!match) continue;
+    if (hit || triples.length + labelled.length > 1) return null;
+    const label = compact(line.replace(match[0], '')).replace(/약$/, '');
+    const product = label.replace(OUTER, '');
+    if (product && product !== compact(name)) return null;
+    let heading = i - 1;
+    while (heading >= 0) {
+      const title = compact(lines[heading]!).replace(/약$/, '');
+      if (!title || title.replace(OUTER, '')) break;
+      heading--;
     }
-    if (hit) break;
+    const previous = lines[heading] ?? '';
+    // A separate heading may qualify the next line. OCR tile separators are
+    // bookkeeping, whereas a model number or an option must match this item.
+    if (INNER.test(compact(previous))) {
+      if (!OUTER.test(label) || previous.search(TRIPLE) < 0) return null;
+    } else if (!IMAGE_MARKER.test(previous) && /\d|옵션|모델|[대중소]형|^[A-Z]$/.test(previous) && compact(previous) !== compact(name)) {
+      return null;
+    }
+    let dims: Dims | null;
+    if (labelled.length) {
+      const [raw, w, wu, d, du, h, hu] = match;
+      if (!w || !d || !h || !wu || !du || !hu || unitOf(wu) !== unitOf(du) || unitOf(wu) !== unitOf(hu)) return null;
+      dims = readSize([raw, w, d, h, hu], true);
+    } else {
+      dims = readSize(match, true);
+    }
+    if (!dims) return null;
+    hit = { dims, line, raw: match[0], labelled: !!labelled.length };
   }
-  const triples = lines.filter((l) => OCR_TRIPLE.test(l) && !INNER.test(l)).length;
-  const snippet = lines.filter((l) => /\d/.test(l) && /(cm|mm|㎝|크기|사이즈|가로|세로|높이|폭|깊이|지름|규격|[xX×])/i.test(l)).join('\n').slice(0, 3000);
-  return { dims: hit, ambiguous: !hit || triples > 1, snippet };
+  return hit;
 }
 
-/** An LLM answer is only kept when its evidence is verbatim and contains all three numbers. */
-export function acceptLlmDims(text: string, p: Record<string, unknown> | null): Dims | null {
-  if (!p || p.abstain || typeof p.evidence !== 'string' || !p.evidence || !text.includes(p.evidence)) return null;
-  const vals = ['width', 'depth', 'height'].map((k) => String(p[k] ?? ''));
-  const tokens = new Set(Array.from(p.evidence.matchAll(/\d+(?:[.,]\d+)?/g), (m) => m[0].replace(',', '.')));
-  if (!vals.every((v) => /^\d{1,4}(?:\.\d{1,2})?$/.test(v) && tokens.has(v))) return null;
-  if (p.unit !== 'cm' && p.unit !== 'mm') return null;
-  return { rawText: `[image-OCR] ${p.evidence}`.replace(/\s+/g, ' ').slice(0, 120), width: vals[0]!, depth: vals[1]!, height: vals[2]!, unit: p.unit, confidence: 'low' };
+/** Only send an independently checkable, labelled-axis line for model confirmation. */
+export function dimsFromOcrText(text: string, name = ''): { dims: Dims | null; ambiguous: boolean; snippet: string } {
+  const hit = ocrEvidence(text, name);
+  if (!hit || hit.labelled) return { dims: null, ambiguous: true, snippet: hit?.line.slice(0, 3000) ?? '' };
+  return { dims: hit.dims, ambiguous: false, snippet: '' };
 }
 
-/**
- * Pack quantity from the product's own text, strongest first: name "5P" / "3개입",
- * detail "구성 : 1P" / "바구니 1개", then the page's "1개씩 구매" single-unit price.
- */
+export function acceptLlmDims(text: string, p: Record<string, unknown> | null, name = ''): Dims | null {
+  if (!p || p.abstain || typeof p.evidence !== 'string') return null;
+  const hit = ocrEvidence(text, name);
+  if (!hit || !hit.line.includes(p.evidence) || !p.evidence.includes(hit.raw) || hit.dims.unit !== p.unit) return null;
+  for (const axis of ['width', 'depth', 'height'] as const) {
+    const value = p[axis];
+    if ((typeof value !== 'string' && typeof value !== 'number') || String(value) !== hit.dims[axis]) return null;
+  }
+  return hit.dims;
+}
+
+/** Only explicit pack counts in the name or product composition are evidence. */
 export function packFromText(name: string, snips: string[], detail: string): Pack | null {
-  const n = /(\d{1,3})\s*(?:P|p|매|개입|입)(?![a-zA-Z가-힣])/.exec(name);
-  if (n && Number(n[1]) >= 1) return { value: Number(n[1]), basis: 'confirmed', evidence: `이름 "${n[0].trim()}"` };
-  const all = [...snips, ...detail.split(/\n+/)].map((s) => s.trim()).filter(Boolean);
-  for (const l of all) {
-    const m = /(?:구성|상품\s*구성|입수)\s*[:：]?\s*[^\d\n]{0,12}?(\d{1,3})\s*(?:P|p|개|입|매)/.exec(l);
-    if (m && Number(m[1]) >= 1) return { value: Number(m[1]), basis: 'confirmed', evidence: `상세 "${m[0].trim().slice(0, 40)}"` };
+  const counts = [...name.matchAll(/(?<![a-z\d.,-])(\d{1,3})\s*(?:P|매|개입|입)(?![a-z\d가-힣])/gi)];
+  if (counts.length > 1) return null;
+  let pack: Pack | null = counts[0] ? { value: Number(counts[0][1]), basis: 'confirmed', evidence: `이름 "${counts[0][0]}"` } : null;
+  for (const line of [...snips, ...detail.split(/\n+/)]) {
+    const m = /^(?:구성|상품\s*구성|입수)\s*[:：]?\s*[가-힣 ]{0,12}(\d{1,3})\s*(?:P|개입|개|입|매)$/i.exec(line.trim());
+    if (!m) continue;
+    const value = Number(m[1]);
+    if (pack && pack.value !== value) return null;
+    pack ??= { value, basis: 'confirmed', evidence: `상세 "${m[0].slice(0, 40)}"` };
   }
-  if (all.some((l) => /1개씩\s*구매/.test(l))) return { value: 1, basis: 'confirmed', evidence: '페이지 "1개씩 구매" 기본가' };
-  return null;
+  return pack?.value ? pack : null;
+}
+
+/** This exact evidence was generated by the old purchase-UI fallback. */
+export function isLegacyPurchasePack(pack: unknown): boolean {
+  return !!pack && typeof pack === 'object' && 'evidence' in pack && pack.evidence === '페이지 "1개씩 구매" 기본가';
 }
 
 export interface PrevItem { id: string; dimensions?: Dims | Record<string, unknown>; packQuantity?: Pack | null; categoryHint?: string; [k: string]: unknown }
@@ -90,7 +155,7 @@ export function mergeItem(crawled: Record<string, unknown>, prev: PrevItem | und
   const out: Record<string, unknown> = { ...crawled, dimensions: d, status: 'unconfirmed', categoryHint: prev?.categoryHint ?? fresh.categoryHint };
   // A previously published confirmed pack value stays (it may carry a manual check);
   // fresh page evidence fills gaps and upgrades reference-only values.
-  const prevPack = prev?.packQuantity ?? null;
+  const prevPack = isLegacyPurchasePack(prev?.packQuantity) ? null : prev?.packQuantity ?? null;
   const pack = prevPack?.basis === 'confirmed' ? prevPack : (fresh.pack ?? prevPack);
   if (pack) out.packQuantity = pack; else delete out.packQuantity;
   return out;
@@ -100,7 +165,7 @@ export function mergeItem(crawled: Record<string, unknown>, prev: PrevItem | und
 export function canonicalItems(items: Record<string, unknown>[]): string {
   const sortKeys = (v: unknown): unknown => Array.isArray(v) ? v.map(sortKeys) : v && typeof v === 'object'
     ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sortKeys((v as Record<string, unknown>)[k])])) : v;
-  return JSON.stringify([...items].map((i) => { const { fetchedAt: _f, ...rest } = i; return sortKeys(rest); }).sort((a, b) => String((a as PrevItem).id).localeCompare(String((b as PrevItem).id))));
+  return JSON.stringify([...items].map((i) => { const rest = { ...i }; delete rest.fetchedAt; return sortKeys(rest); }).sort((a, b) => String((a as PrevItem).id).localeCompare(String((b as PrevItem).id))));
 }
 
 export interface Gate { ok: boolean; reasons: string[] }

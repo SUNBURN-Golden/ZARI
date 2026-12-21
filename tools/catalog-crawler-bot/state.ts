@@ -132,7 +132,7 @@ export function acquireLock(paths: StatePaths): () => void {
     fd = tryCreate();
   } catch {
     const owner = Number(readFileSync(paths.lock, 'utf8').trim());
-    let alive = false;
+    let alive: boolean;
     try {
       process.kill(owner, 0);
       alive = Number.isInteger(owner) && owner > 0;

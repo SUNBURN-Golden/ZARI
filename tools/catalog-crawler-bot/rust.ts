@@ -34,6 +34,8 @@ export function buildBundle(items: unknown[], createdAt: string, version = '1'):
 }
 
 export interface ReviewResult {
+  bundleId: string | null;
+  itemCount: number;
   quarantined: boolean;
   codes: string[];
   items: { index: number; id: string; codes: string[] }[];

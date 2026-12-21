@@ -23,6 +23,9 @@ exec 8>"$ZARI_HOME/pipeline.lock"
 if ! flock -n 8; then note "skip: previous ZARI run still active"; exit 0; fi
 
 export PATH="$ZARI_HOME/node/bin:$PATH" ZARI_HOME ZARI_BUNDLE_TOOL="$ZARI_HOME/bin/catalog_bundle_tool" HOME=/root
+if [ -e "$ZARI_HOME/publish-pending.json" ]; then
+  note "previous publication needs verification"; status verification_pending previous_publication_unverified; exit 1
+fi
 if [ -f "$ZARI_HOME/secrets/deepseek.env" ]; then set -a; . "$ZARI_HOME/secrets/deepseek.env"; set +a; fi
 if [ -f "$ZARI_HOME/state/STOP" ]; then note "skip: STOP file present"; status skipped stop_file; exit 0; fi
 START=$(date +%s)
@@ -38,11 +41,16 @@ timeout --kill-after=60 75m flock -w 300 -E 75 /var/lock/zecbot-browser.lock \
 rc=$?
 if [ $rc -eq 75 ]; then note "skip: zecbot browser lock busy"; status skipped browser_lock_busy; exit 0; fi
 note "crawl phase exit=$rc"
+if [ "$rc" -ne 0 ]; then status not_published "crawl_exit_$rc"; exit "$rc"; fi
+if [ -f "$ZARI_HOME/state/STOP" ]; then status not_published stop_file; exit 1; fi
 LEFT=$(( 90*60 - ($(date +%s) - START) - 30 ))
 [ $LEFT -lt 120 ] && LEFT=120
 timeout --kill-after=30 ${LEFT}s nice -n 10 node "$APP/publish.ts" "$@"
 rc=$?
 note "publish phase exit=$rc duration=$(( $(date +%s) - START ))s"
+if [ "$rc" -gt 1 ] && [ -e "$ZARI_HOME/publish-pending.json" ]; then
+  status verification_pending "publish_exit_$rc"
+fi
 python3 - "$ZARI_HOME/status.json" "$(( $(date +%s) - START ))" <<'PY' 2>/dev/null
 import json,sys
 p=sys.argv[1]; s=json.load(open(p)); s['durationSec']=int(sys.argv[2]); json.dump(s,open(p,'w'),ensure_ascii=False,indent=1)
