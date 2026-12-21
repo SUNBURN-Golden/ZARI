@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { SpaceFitBlock, SpaceFitCandidate, SpaceFitPrice } from '../../src/contracts/generated/dto';
+import type { Offer, Provenance, SpaceFitBlock, SpaceFitCandidate, SpaceFitPrice } from '../../src/contracts/generated/dto';
 import {
   candidateTitle,
   displayName,
+  dimensionLabel,
+  quantityLine,
+  sellerSite,
+  sellerUrl,
   compareCandidates,
   distinctMeta,
   isReferencePrice,
@@ -133,11 +137,15 @@ describe('space-fit price line', () => {
     expect(SPACE_FIT_COPY.listingPrice('1,000')).toBe('1,000원');
   });
 
-  it('keeps the approved fallback when the price is unknown or the pack quantity cannot price one unit', () => {
+  it('keeps the fallback for unknown prices and rejects invalid pack counts', () => {
     const unknown = '가격은 파는 곳에서 봐 주세요';
     expect(priceLine(makeBlock({ price: { state: 'unknown' } }))).toEqual({ kind: 'unknown', text: unknown });
     expect(priceLine(makeBlock({ price: knownPrice({ packQuantity: '0', unitPriceKrw: null }) }))).toEqual({ kind: 'unknown', text: unknown });
-    expect(priceLine(makeBlock({ price: knownPrice({ packQuantity: '3', packPriceKrw: '10000', unitPriceKrw: null }) }))).toEqual({ kind: 'unknown', text: unknown });
+  });
+
+  it.each(['4', '6'])('quotes whole packs without inventing a unit price for %s items', (quantity) => {
+    const price = knownPrice({ packQuantity: '3', packPriceKrw: '1000', unitPriceKrw: null });
+    expect(priceLine(makeBlock({ quantity, price }))).toEqual({ kind: 'priced', text: '다 해서 2,000원' });
   });
 
   it('holds the Argon-approved copy verbatim', () => {
@@ -168,7 +176,7 @@ describe('space-fit display helpers', () => {
       blocks: [
         makeBlock({ category: { hint: 'bin', label: '수납함' } }),
         makeBlock({ category: { hint: 'bin', label: '수납함' }, variantId: 'same' }),
-        makeBlock({ source: 'daiso', category: { hint: 'bin', label: '정리함' }, variantId: 'other' }),
+        makeBlock({ source: 'daiso', sellerId: 'seller-daiso', category: { hint: 'bin', label: '정리함' }, variantId: 'other' }),
       ],
     });
     expect(distinctMeta(candidate)).toEqual([
@@ -196,5 +204,59 @@ describe('displayName', () => {
 describe('reference notice', () => {
   it('uses the Argon-approved wording', () => {
     expect(REFERENCE_NOTICE).toBe('사기 전에 판매 페이지에서 실제 크기와 가격을 꼭 확인해 주세요.');
+  });
+});
+
+describe('space-fit result certainty', () => {
+  const measured = makeBlock({ dimensions: { provenance: 'confirmed', origin: 'unspecified', basis: 'unspecified' } });
+  const confirmed = makeCandidate({
+    unconfirmed: false, dimensionProvenance: 'confirmed', blocks: [measured],
+    checks: { outer: 'pass', inner: 'not_applicable', installation: 'pass', opening: 'pass',
+      access: 'pass', supportLoad: 'pass', orientation: 'pass', quantity: 'pass', tolerance: 'pass' },
+  });
+
+  it('distinguishes measured, reference and OCR sizes, even in one placement', () => {
+    const ocr = makeBlock({ dimensions: { provenance: 'reference', origin: 'imageOcr', basis: 'low' } });
+    expect(dimensionLabel(ocr)).toBe('사진에서 읽은 참고 치수');
+    expect(dimensionLabel(makeBlock())).toBe('참고 치수');
+    expect(dimensionLabel(measured)).toBe('확인된 치수');
+    expect(quantityLine(confirmed)).toBe('외경 기준으로 1개를 놓을 수 있어요');
+    expect(quantityLine({ ...confirmed, blocks: [measured, ocr] })).toContain('2개가 예상돼요');
+    expect(quantityLine({ ...confirmed, unconfirmed: true })).toContain('예상돼요');
+    expect(quantityLine({ ...confirmed, dimensionProvenance: 'reference' })).toContain('예상돼요');
+  });
+
+  it.each(['outer', 'installation', 'opening', 'access', 'supportLoad', 'tolerance'])('keeps unknown %s conditional', (key) => {
+    expect(quantityLine({ ...confirmed, checks: { ...confirmed.checks, [key]: 'unknown' } })).toContain('예상돼요');
+  });
+});
+
+describe('space-fit offer links', () => {
+  const provenance: Provenance = { origin: 'userDeclared', verification: 'unverified', evidenceIds: [], ruleIds: [], inputRefs: [], observedAt: null };
+  function offer(seller: string, url: string, out = false): Offer {
+    return {
+      id: seller, sellerId: seller, variantId: 'item', bundleComponents: [], observedAt: null,
+      inventory: { state: 'known', value: out ? 'outOfStock' : 'inStock', provenance },
+      url: { state: 'known', value: url, provenance },
+      packPrice: { state: 'known', value: '10000', provenance },
+      packQuantity: { state: 'known', value: 2, provenance },
+      shipping: { state: 'unknown', reason: 'sourceMissing' },
+    };
+  }
+  const first = 'https://mujikorea.co.kr/products/1';
+  const selected = 'https://www.daisomall.co.kr/pd/p0001234567';
+  const block = makeBlock({ variantId: 'item', sellerId: 'seller-daiso', urls: [first, selected], price: knownPrice() });
+
+  it('uses the selected seller even when an out-of-stock listing is first', () => {
+    const offers = [offer('seller-muji', first, true), offer('seller-daiso', selected)];
+    expect(sellerSite(block)).toBe('daiso');
+    expect(sellerUrl(block, offers)).toBe(selected);
+    const unpriced: Offer = { ...offer('seller-daiso', first), packPrice: { state: 'unknown', reason: 'sourceMissing' } };
+    const reference = { ...block, source: 'daiso' as const, price: knownPrice({ basis: 'reference' }) };
+    expect(sellerUrl(reference, [unpriced, ...offers])).toBe(selected);
+    expect(sellerUrl({ ...reference, price: knownPrice({ basis: 'reference', packPriceKrw: '999' }) }, [unpriced, ...offers])).toBeNull();
+    expect(sellerUrl({ ...block, urls: [first] }, offers)).toBeNull();
+    expect(sellerUrl(block, [offer('seller-daiso', selected, true)])).toBeNull();
+    expect(sellerUrl(block, [offer('seller-daiso', first), ...offers])).toBeNull();
   });
 });

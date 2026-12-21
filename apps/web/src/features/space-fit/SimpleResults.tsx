@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { SpaceFitBlock, SpaceFitCandidate } from '../../contracts/generated/dto';
-import { displayName, priceLine, rowTitle, sellerLabel, totalQuantityText } from './results';
+import type { Offer, SpaceFitBlock, SpaceFitCandidate } from '../../contracts/generated/dto';
+import { dimensionLabel, displayName, priceLine, quantityLine, rowTitle, sellerLabel, sellerSite, sellerUrl } from './results';
 import { sketchFor } from './sketches';
 
 /** First page sizes; later pages use the same step (existing 더 보기 pattern). */
@@ -20,7 +20,7 @@ function Picture({ block }: { block: SpaceFitBlock }) {
   </svg>;
 }
 
-function Card({ candidate }: { candidate: SpaceFitCandidate }) {
+function Card({ candidate, offers }: { candidate: SpaceFitCandidate; offers: Offer[] }) {
   const blocks = candidate.blocks;
   const distinct = blocks.filter((block, index) => blocks.findIndex((other) => other.variantId === block.variantId) === index);
   const prices = distinct.map(priceLine);
@@ -29,20 +29,22 @@ function Card({ candidate }: { candidate: SpaceFitCandidate }) {
     <div className="sf-pics">{distinct.slice(0, 2).map((block) => <Picture key={block.variantId} block={block} />)}</div>
     <div className="sf-body">
       <h3 className="sf-name">{rowTitle(candidate)}</h3>
-      <p className="sf-count">수납함 {totalQuantityText(candidate)}개가 딱 들어가요</p>
+      <p className="sf-count">{quantityLine(candidate)}</p>
       {distinct.map((block, index) => <div className="sf-item" key={block.variantId}>
         {distinct.length > 1 && <p className="sf-item-name">{displayName(block.name)}</p>}
-        <p className="sf-size">{sizeText(block)}</p>
+        <p className="sf-size">{dimensionLabel(block)} · {sizeText(block)}</p>
         {(!allUnknown || index === 0) && <p className="sf-price">{prices[index]!.text}</p>}
       </div>)}
-      <div className="sf-links">{distinct.flatMap((block) => block.urls.slice(0, 1).map((url) => {
-        const seller = sellerLabel(block.source);
+      <div className="sf-links">{distinct.map((block) => {
+        const url = sellerUrl(block, offers);
+        if (!url) return null;
+        const seller = sellerLabel(sellerSite(block));
         const name = distinct.length > 1 ? `${displayName(block.name)} ` : '';
         return <a key={`${block.variantId}|${url}`} className="sf-link" href={url} target="_blank" rel="noopener noreferrer">
           {seller && <span className="sf-seller">{seller}</span>}
           <span>{name}판매처에서 보기 (새 탭)</span>
         </a>;
-      }))}</div>
+      })}</div>
     </div>
   </li>;
 }
@@ -56,7 +58,7 @@ function focusCard(id: string) {
  * Every placement stays a card (no collapse by product). Singles and two-product
  * combinations keep separate lists and 더 보기 controls, with distinct accessible names.
  */
-export function SimpleResults({ candidates }: { candidates: SpaceFitCandidate[] }) {
+export function SimpleResults({ candidates, offers }: { candidates: SpaceFitCandidate[]; offers: Offer[] }) {
   const [singleLimit, setSingleLimit] = useState(FIRST_SINGLES);
   const [comboLimit, setComboLimit] = useState(FIRST_COMBOS);
   const pendingFocus = useRef<string | null>(null);
@@ -80,11 +82,11 @@ export function SimpleResults({ candidates }: { candidates: SpaceFitCandidate[] 
   };
 
   return <>
-    {singles.length > 0 && <ul className="sf-cards" aria-label="찾은 수납함">{singles.slice(0, singleLimit).map((candidate) => <Card key={candidate.id} candidate={candidate} />)}</ul>}
+    {singles.length > 0 && <ul className="sf-cards" aria-label="찾은 수납함">{singles.slice(0, singleLimit).map((candidate) => <Card key={candidate.id} candidate={candidate} offers={offers} />)}</ul>}
     {singles.length > singleLimit && <button type="button" className="sf-more" aria-label="수납함 더 보기" onClick={showMoreSingles}>더 보기</button>}
     {combos.length > 0 && <section className="sf-combos" aria-labelledby="sf-combos-title">
       <h2 id="sf-combos-title" className="sf-section-title">조합</h2>
-      <ul className="sf-cards">{combos.slice(0, comboLimit).map((candidate) => <Card key={candidate.id} candidate={candidate} />)}</ul>
+      <ul className="sf-cards">{combos.slice(0, comboLimit).map((candidate) => <Card key={candidate.id} candidate={candidate} offers={offers} />)}</ul>
       {combos.length > comboLimit && <button type="button" className="sf-more" aria-label="조합 더 보기" onClick={showMoreCombos}>더 보기</button>}
     </section>}
   </>;

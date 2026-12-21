@@ -1,3 +1,4 @@
+import { IDBFactory } from 'fake-indexeddb';
 import { expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import type { CatalogBundleReview, CatalogSnapshot, SpaceFitPage } from '../../src/contracts/generated/dto';
@@ -86,4 +87,30 @@ it('keeps a listing pack quantity in the space-fit side channel',async()=>{
   const muji=loaded.listings.filter((item)=>item.source==='muji');
   expect(muji.map((item)=>[item.name,item.packQuantity])).toEqual([['합성 수납함 (소형)',{basis:'confirmed',evidence:'2개입',value:2}],['합성 수납함 (대형)',{basis:'reference',evidence:'단품 추정',value:1}]]);
   expect(loaded.listings.find((item)=>item.source==='daiso')?.packQuantity).toBeUndefined();
+});
+
+it('rechecks the repository, revalidates cached data on failure and reports storage errors', async () => {
+  const text = readFileSync('tests/fixtures/space-fit/catalog.json', 'utf8');
+  const { bundleId, sha256, createdAt } = JSON.parse(text).manifest;
+  const latest = { schemaVersion: 1, bundleId, sha256, bytes: Buffer.byteLength(text), bundlePath: `catalog/v1/${bundleId}/bundle.json` };
+  const snapshot = JSON.parse(readFileSync('tests/fixtures/space-fit/input.json', 'utf8')).catalog as CatalogSnapshot;
+  const reviewer = { review: vi.fn(async () => ({ bundleId, quarantined: false, snapshot } as CatalogBundleReview)) };
+  const http = vi.fn(async (url: string) => url.endsWith('latest.json') ? Response.json(latest) : new Response(text));
+  vi.stubEnv('VITE_ZARI_CATALOG_R2_BASE', BASE);
+  vi.stubGlobal('fetch', http);
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.resetModules();
+  try {
+    const { loadCatalog } = await import('../../src/features/space-fit/catalog');
+    await expect(loadCatalog(reviewer)).resolves.toMatchObject({ createdAt, cached: false, cacheFailed: false });
+    http.mockRejectedValueOnce(new Error('offline'));
+    await expect(loadCatalog(reviewer)).resolves.toMatchObject({ createdAt, cached: true, cacheFailed: false });
+    expect(reviewer.review).toHaveBeenCalledTimes(2);
+    vi.stubGlobal('indexedDB', undefined);
+    await expect(loadCatalog(reviewer)).resolves.toMatchObject({ createdAt, cached: false, cacheFailed: true });
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  }
 });

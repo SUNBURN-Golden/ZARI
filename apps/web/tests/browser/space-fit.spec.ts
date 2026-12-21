@@ -17,7 +17,7 @@ async function importCatalog(page: import('@playwright/test').Page, file=catalog
 }
 async function search(page: import('@playwright/test').Page) {
   await page.getByRole('button',{name:'맞는 수납함 찾기',exact:true}).click();
-  await expect(page.locator('#space-summary')).toContainText(/이 자리에 맞는 수납함|고르신 내용에 맞는 수납함이 아직 없어요|이 자리에 맞는 수납함이 없어요/);
+  await expect(page.locator('#space-summary')).toContainText(/수납함 배치 후보|고르신 내용에 맞는 수납함이 아직 없어요|이 자리에 맞는 수납함이 없어요/);
   await expect(page.locator('#space-summary')).toBeFocused();
 }
 async function openMore(page: import('@playwright/test').Page) {
@@ -38,7 +38,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   await expect(page.getByRole('link',{name:'전문가 모드'})).toHaveCount(0);
   await importCatalog(page); await fill(page);
   await search(page);
-  await expect(page.locator('#space-summary')).toHaveText('이 자리에 맞는 수납함 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
   await expect(page.getByText('치수 확인 중',{exact:false})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'조합 더 찾기'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'참고치'})).toHaveCount(0);
@@ -49,7 +49,10 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   expect(visible).toBeGreaterThan(0);
   expect(visible).toBeLessThanOrEqual(6);
   const first=singles.first();
-  await expect(first.getByText(/수납함 \d+개가 딱 들어가요/)).toBeVisible();
+  await expect(first.getByText(/입력한 크기 기준으로 \d+개가 예상돼요/)).toBeVisible();
+  await expect(first.locator('.sf-size')).toContainText('참고 치수');
+  await expect(page.locator('.sf-card', { hasText: /딱 들어가요|치수 미확인/ })).toHaveCount(0);
+  await expect(page.locator('.sf-catalog time')).toHaveAttribute('datetime','2026-11-05T00:00:00Z');
   await expect(first.getByText('가격은 파는 곳에서 봐 주세요').first()).toBeVisible();
   const links=first.getByRole('link',{name:/판매처에서 보기 \(새 탭\)$/});
   for(const link of await links.all()) await expect(link).toHaveAttribute('target','_blank');
@@ -80,9 +83,9 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
     expect(new Set(names).size).toBe(names.length);
   }
   await fill(page,['200','200','40']);
-  await expect(page.getByText('크기를 바꿨어요. 다시 찾아 주세요.')).toBeVisible();
+  await expect(page.getByText('이전 결과예요. 여유 틈은 0.5cm였어요. 현재 조건으로 다시 찾아 주세요.')).toBeVisible();
   await search(page);
-  await expect(page.locator('#space-summary')).toContainText(/이 자리에 맞는 수납함 \d+개를 찾았어요/);
+  await expect(page.locator('#space-summary')).toContainText(/수납함 배치 후보 \d+개를 찾았어요/);
   await expect(page.getByRole('button',{name:'수납함 더 보기',exact:true})).toBeVisible();
   await page.reload(); await expect(page.getByRole('textbox',{name:'가로',exact:true})).toHaveValue('200');
 });
@@ -135,6 +138,7 @@ test('invalid inputs focus the associated field and offline errors preserve inpu
   await expect(page.getByRole('alert')).toContainText('가로를');
   await expect(page.getByRole('textbox',{name:'가로',exact:true})).toBeFocused();
   await expect(page.getByRole('textbox',{name:'가로',exact:true})).toHaveAttribute('aria-invalid','true');
+  await page.route('**/catalog/v1/**',route=>route.abort());
   await page.reload();await fill(page);
   await page.getByRole('button',{name:'맞는 수납함 찾기',exact:true}).click();
   await expect(page.locator('.space-empty[data-reason="noData"]')).toContainText('상품 자료를 아직 받지 못했어요');
@@ -210,16 +214,16 @@ test('더 고르기 hides clearance, sort and seller filters and is keyboard acc
 test('seller filter in 더 고르기 announces the new count and reset restores the default',async({page})=>{
   await page.setViewportSize({width:390,height:844});
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
-  await expect(page.locator('#space-summary')).toHaveText('이 자리에 맞는 수납함 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
   const details=await openMore(page);
   const chip=details.getByRole('button',{name:'무인양품',exact:true});
   await expect(chip).toHaveAttribute('aria-pressed','false');
   await chip.click();
   await expect(chip).toHaveAttribute('aria-pressed','true');
   // Every candidate in this fixture is sold by MUJI, so the count stays 9 and is announced.
-  await expect(page.locator('#space-summary')).toHaveText('이 자리에 맞는 수납함 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
   const status=page.locator('.sf-results .space-visually-hidden[role="status"]');
-  await expect(status).toHaveText('이 자리에 맞는 수납함 9개를 찾았어요');
+  await expect(status).toHaveText('수납함 배치 후보 9개를 찾았어요');
   await details.getByRole('button',{name:'처음대로 돌리기',exact:true}).click();
   await expect(chip).toHaveAttribute('aria-pressed','false');
   expect(await page.evaluate(()=>location.hash)).not.toContain('seller=');
@@ -253,7 +257,6 @@ test('auto-steps surface two-product combinations without pressing 조합 더 �
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page,['200','200','40']); await search(page);
   await expect(page.locator('.sf-results')).toHaveAttribute('aria-busy','false');
   await expect(page.getByRole('button',{name:'맞는 수납함 찾기',exact:true})).toBeEnabled();
-  await expect(page.getByRole('button',{name:'조합 더 찾기'})).toHaveCount(0);
   await expect.poll(async()=>Number((await page.locator('#space-summary').textContent())?.match(/(\d+)개/)?.[1] ?? 0),{timeout:20000}).toBeGreaterThan(100);
   await expect(page.locator('.sf-combos')).toBeVisible({timeout:20000});
   await expect(page.locator('.sf-combos .sf-name',{hasText:'+'}).first()).toBeVisible();
@@ -314,13 +317,65 @@ test('a failed catalog load shows the noData empty state with a retry action',as
   await expect(empty).toBeVisible();
 });
 
-test('stopping a search keeps the inputs and reports a stopped state or the shown rows',async({page})=>{
+// Hold a real WASM response so the test controls exactly when it reaches React.
+async function holdSearch(page: import('@playwright/test').Page) {
+  await page.evaluate(() => {
+    const send = Worker.prototype.postMessage;
+    const terminate = Worker.prototype.terminate;
+    Worker.prototype.postMessage = function(message, transfer = []) {
+      if (message.type === 'start') {
+        const receive = this.onmessage!;
+        this.onmessage = (event) => {
+          document.body.dataset.held = 'yes';
+          window.addEventListener('release-result', () => receive.call(this, event), { once: true });
+          window.addEventListener('fail-search', () => this.dispatchEvent(new ErrorEvent('error')), { once: true });
+        };
+        this.terminate = () => {
+          terminate.call(this);
+          document.body.dataset.terminated = 'yes';
+        };
+      }
+      send.call(this, message, Array.isArray(transfer) ? { transfer } : transfer);
+    };
+  });
+}
+
+test('stopping terminates the worker and ignores its late response',async({page})=>{
   await page.setViewportSize({width:390,height:844});
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page,['200','200','40']);
+  await holdSearch(page);
   await page.getByRole('button',{name:'맞는 수납함 찾기',exact:true}).click();
-  await page.getByRole('button',{name:'찾기 멈추기',exact:true}).click({timeout:2000}).catch(()=>undefined);
-  await expect(page.getByText('찾기를 멈췄어요. 입력은 그대로 있어요.').or(page.locator('.sf-results'))).toBeVisible();
+  await expect(page.locator('body')).toHaveAttribute('data-held','yes');
+  await page.getByRole('button',{name:'찾기 멈추기',exact:true}).click();
+  await expect(page.locator('body')).toHaveAttribute('data-terminated','yes');
+  await page.evaluate(() => window.dispatchEvent(new Event('release-result')));
+  await expect(page.locator('[data-reason="stopped"]')).toContainText('찾기를 멈췄어요. 입력은 그대로 있어요.');
+  await expect(page.locator('.sf-results')).toHaveCount(0);
   await expect(page.getByRole('textbox',{name:'가로',exact:true})).toHaveValue('200');
+});
+
+test('failed clearance rerun keeps the previous clearance visible until a valid page arrives', async({page})=>{
+  await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
+  const details = await openMore(page);
+  await holdSearch(page);
+  await details.getByRole('button',{name:'1cm',exact:true}).click();
+  await expect(page.locator('body')).toHaveAttribute('data-held','yes');
+  await expect(page.locator('.sf-results')).toHaveAttribute('data-stale','true');
+  await page.evaluate(() => window.dispatchEvent(new Event('fail-search')));
+  await expect(page.getByRole('alert')).toContainText('계산하지 못했어요');
+  await expect(page.locator('.sf-results[data-stale=true]')).toContainText('여유 틈은 0.5cm였어요');
+});
+
+test('a large grid search reports partial results and continues on demand', async({page})=>{
+  await page.goto('/#/space-fit?type=unused'); await importCatalog(page); await fill(page,['1000','1000','40']); await search(page);
+  const more = page.getByRole('button',{name:'조합 더 찾기',exact:true});
+  await expect(more).toBeEnabled();
+  await expect(page.locator('.sf-search-progress')).toContainText('지금까지 찾은 배치만');
+  const count = page.locator('#space-summary span');
+  const before = Number(await count.textContent());
+  expect(before).toBeGreaterThan(700);
+  await more.click();
+  await expect.poll(async () => Number(await count.textContent())).toBeGreaterThan(before);
 });
 
 for(const width of [320,390,1440] as const) for(const theme of ['light','dark'] as const) test(`space fit results have no axe violations at ${width} ${theme}`,async({page})=>{

@@ -128,3 +128,9 @@ SVG 도면의 의미 있는 선은 `--zari-canvas-outline`, 선택은 `--zari-se
 | SpaceFitMore | 보이는 글자 `더 보기`. 접근 이름은 `수납함 더 보기`/`조합 더 보기`. 누르면 새로 열린 첫 카드로 초점 이동 | more remaining, last page (단추 사라짐), keyboard |
 | SpaceFitMoreOptions | 결과 맨 아래 기본 닫힌 `더 고르기` details. `여유 틈`·정렬·판매처·`처음대로 돌리기`. summary 높이 48px 이상 | closed, open, keyboard, forced-colors |
 | SpaceFitReferenceNotice | 결과 목록 위 한 줄. Argon 승인 문구 `사기 전에 판매 페이지에서 실제 크기와 가격을 꼭 확인해 주세요.` | visible |
+
+#### SpaceFit 결과 신뢰도 보완 (구현 초안)
+
+- 수량은 배치별 예상치로 표시한다. 미확인 판정이 있으면 확정 표현을 쓰지 않고, 상품마다 확인된 치수와 참고 치수(사진 포함)를 구분한다.
+- 이전 결과에는 실제 적용한 여유 틈을 표시한다. 상품 자료 기준 시각, 이전 자료 사용과 저장 실패를 알린다.
+- 조합 탐색이 끝나지 않으면 현재까지의 결과임을 알린다. `조합 더 찾기`는 계산을 이어가고 `더 보기`는 이미 받은 배치를 펼친다.
