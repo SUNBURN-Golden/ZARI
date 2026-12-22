@@ -11,7 +11,7 @@ export type RobotsParse = { ok: true; robots: Robots } | { ok: false; reason: st
 
 export function parseRobots(text: string, status: number | null): RobotsParse {
   if (status !== 200) return { ok: false, reason: `robots_status_${status ?? 'unknown'}` };
-  const body = text.replace(/^﻿/, '');
+  const body = text.replace(/^\uFEFF/, '');
   if (body.trim() === '') return { ok: false, reason: 'robots_empty' };
   if (/<\s*(?:!doctype|html|head|body)\b/i.test(body)) return { ok: false, reason: 'robots_not_text' };
   const lines = body.split(/\r?\n/).map((line) => line.replace(/#.*$/, '').trim()).filter(Boolean);

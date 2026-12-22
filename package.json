@@ -16,7 +16,7 @@
     "contracts:generate": "node scripts/contracts.mjs generate",
     "contracts:check": "node scripts/contracts.mjs check",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint apps/web/src apps/web/tests",
+    "lint": "eslint apps/web/src apps/web/tests tools/catalog-crawler-bot tools/catalog-crawler-server",
     "test": "vitest run",
     "build": "npm run wasm:build && vite build",
     "test:build": "npm run wasm:build && vite build --mode test",
