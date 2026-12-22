@@ -83,7 +83,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
     expect(new Set(names).size).toBe(names.length);
   }
   await fill(page,['200','200','40']);
-  await expect(page.getByText('이전 결과예요. 여유 틈은 0.5cm였어요. 현재 조건으로 다시 찾아 주세요.')).toBeVisible();
+  await expect(page.locator('.sf-results[data-stale=true]').getByText('크기를 바꿨어요. 다시 찾아 주세요.', { exact: true })).toBeVisible();
   await search(page);
   await expect(page.locator('#space-summary')).toContainText(/수납함 배치 후보 \d+개를 찾았어요/);
   await expect(page.getByRole('button',{name:'수납함 더 보기',exact:true})).toBeVisible();
@@ -354,6 +354,15 @@ test('stopping terminates the worker and ignores its late response',async({page}
   await expect(page.getByRole('textbox',{name:'가로',exact:true})).toHaveValue('200');
 });
 
+test('replacing the catalog identifies results from the previous catalog', async({page})=>{
+  await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
+  await page.getByLabel('치수 번들 JSON').setInputFiles(pricedCatalog);
+  await expect(page.getByText(/개발용 파일: catalog-listing.json/)).toBeVisible();
+  await expect(page.locator('.sf-results[data-stale=true]').getByText('이전 상품 자료로 찾은 결과예요. 다시 찾아 주세요.', { exact: true })).toBeVisible();
+  await search(page);
+  await expect(page.locator('.sf-results')).toHaveAttribute('data-stale','false');
+});
+
 test('failed clearance rerun keeps the previous clearance visible until a valid page arrives', async({page})=>{
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
   const details = await openMore(page);
@@ -363,7 +372,10 @@ test('failed clearance rerun keeps the previous clearance visible until a valid 
   await expect(page.locator('.sf-results')).toHaveAttribute('data-stale','true');
   await page.evaluate(() => window.dispatchEvent(new Event('fail-search')));
   await expect(page.getByRole('alert')).toContainText('계산하지 못했어요');
-  await expect(page.locator('.sf-results[data-stale=true]')).toContainText('여유 틈은 0.5cm였어요');
+  const stale = page.locator('.sf-results[data-stale=true]');
+  await expect(stale).toContainText('이전 결과예요. 여유 틈은 0.5cm였어요. 다시 찾아 주세요.');
+  await page.getByRole('textbox',{name:'가로',exact:true}).fill('65');
+  await expect(stale).toContainText('크기를 바꿨어요. 여유 틈은 0.5cm였어요. 다시 찾아 주세요.');
 });
 
 test('a large grid search reports partial results and continues on demand', async({page})=>{

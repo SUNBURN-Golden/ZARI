@@ -56,7 +56,8 @@ export function SpaceFit() {
   const [error, setError] = useState('');
   const [invalidAxis, setInvalidAxis] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
-  const [stale, setStale] = useState(false);
+  const [staleReason, setStaleReason] = useState<'dimensions' | 'catalog' | 'clearance' | null>(null);
+  const stale = staleReason !== null;
   const [imported, setImported] = useState<LoadedCatalog | null>(null);
   const [page, setPage] = useState<ResultPage | null>(null);
   const [clearance, setClearance] = useState<ClearanceMm>(initialClearance);
@@ -116,7 +117,7 @@ export function SpaceFit() {
     node.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
   }, [reason]);
   const edit = (index: number, value: string) => {
-    stop(); setStale(true); setError(''); setInvalidAxis(null); setStopped(false);
+    stop(); setStaleReason('dimensions'); setError(''); setInvalidAxis(null); setStopped(false);
     setSpace((old) => old.map((s,i) => i === index ? value : s) as [string,string,string]);
   };
   /**
@@ -132,7 +133,7 @@ export function SpaceFit() {
     setBusy(true); setError(''); setInvalidAxis(null); setLoadFailed(false); setStopped(false);
     // A clearance re-run keeps the old rows until its first page replaces them,
     // so the summary never flashes the empty text while it recomputes.
-    if (keepPage) setStale(true);
+    if (keepPage) setStaleReason(refresh ? 'catalog' : 'clearance');
     else setPage(null);
     setFilterStatus('');
     moveFocus.current = focusSummary;
@@ -177,7 +178,7 @@ export function SpaceFit() {
           if (firstPage) {
             firstPage = false;
             setPage(accepted);
-            setStale(false);
+            setStaleReason(null);
             setBusy(false);
           } else {
             setPage((old) => old?.inputRevision === accepted.inputRevision ? {
@@ -234,7 +235,7 @@ export function SpaceFit() {
     setStopped(true);
   };
   const importLocal = async (file: File) => {
-    stop(); const current = revision.current; setError(''); setStale(true); setStopped(false); setLoadFailed(false);
+    stop(); const current = revision.current; setError(''); setStaleReason('catalog'); setStopped(false); setLoadFailed(false);
     try {
       const read = await readBundleFile(file);
       if (!('text' in read)) throw new Error('file_large');
@@ -270,7 +271,11 @@ export function SpaceFit() {
       <p role="status" aria-live="polite">{busy ? '들어갈 수 있는지 맞춰 보고 있어요.' : stopped && page ? '찾기를 멈췄어요. 입력은 그대로 있어요.' : ''}</p>
       {(busy || autoStepping) && <button type="button" onClick={stopByUser}>찾기 멈추기</button>}
       {page && <section className="sf-results" aria-labelledby="space-summary" aria-busy={busy} data-stale={stale}>
-        {stale && <p role="status">이전 결과예요. 여유 틈은 {clearanceLabel(page.clearance)}였어요. 현재 조건으로 다시 찾아 주세요.</p>}
+        {stale && <p role="status">
+          {staleReason === 'dimensions' ? '크기를 바꿨어요.' : staleReason === 'catalog' ? '이전 상품 자료로 찾은 결과예요.' : '이전 결과예요.'}
+          {page.clearance !== clearance && ` 여유 틈은 ${clearanceLabel(page.clearance)}였어요.`}
+          {!busy && ' 다시 찾아 주세요.'}
+        </p>}
         <p className="space-visually-hidden" role="status" aria-live="polite" aria-atomic="true">{filterStatus}</p>
         <h2 id="space-summary" ref={summary} className="sf-summary" tabIndex={-1} aria-live="polite" aria-atomic="true">
           {shown.length === 0 ? summaryText : <>수납함 배치 후보 <span aria-live="off">{shown.length}</span>개를 찾았어요</>}
