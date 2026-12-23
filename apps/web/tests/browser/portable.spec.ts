@@ -384,6 +384,19 @@ test('an incomplete staged update never replaces the active build', async ({
   await expect(page.getByTestId('project-list')).toBeVisible();
   // First visit: real build stages → reload promotes it to `active`.
   await waitForStagedBuild(page);
+  const checked = await page.evaluate(async () => {
+    const manifest: { assets: string[]; integrity: Record<string, { size: number; sha256: string }> } =
+      await (await fetch('zari-build.json')).json();
+    const bytes = await (await fetch('index.html')).arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    return {
+      maps: manifest.assets.filter((path) => path.endsWith('.map')),
+      index: manifest.integrity['index.html'],
+      actual: { size: bytes.byteLength, sha256: Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('') },
+    };
+  });
+  expect(checked.maps).toEqual([]);
+  expect(checked.index).toEqual(checked.actual);
   await page.reload();
   await expect(page.getByTestId('project-list')).toBeVisible();
   const realBuild = await page.evaluate(async () => {
@@ -401,9 +414,9 @@ test('an incomplete staged update never replaces the active build', async ({
       'staged.json',
       new Response(
         JSON.stringify({
+          ...manifest,
           buildId: 'incomplete-build',
           builtAt: new Date().toISOString(),
-          assets: manifest.assets,
         }),
       ),
     );

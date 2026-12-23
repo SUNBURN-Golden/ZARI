@@ -47,20 +47,36 @@ function manifestOk(m) {
     m.buildId.length > 0 &&
     typeof m.builtAt === 'string' &&
     Array.isArray(m.assets) &&
-    m.assets.every(
-      (a) =>
-        typeof a === 'string' &&
-        a.length > 0 &&
-        !a.startsWith('/') &&
-        !a.includes('..') &&
-        !a.includes('://'),
-    )
+    m.assets.includes('index.html') &&
+    new Set(m.assets).size === m.assets.length &&
+    m.assets.every((path) => {
+      const entry = m.integrity?.[path];
+      return typeof path === 'string' &&
+        /^[\w.-]+(?:\/[\w.-]+)*$/.test(path) &&
+        !path.includes('..') && !path.endsWith('.map') && path !== MANIFEST &&
+        Number.isSafeInteger(entry?.size) && entry.size >= 0 &&
+        typeof entry.sha256 === 'string' && /^[a-f0-9]{64}$/.test(entry.sha256);
+    })
   );
 }
 
+// A navigation must never wait on a network download. While one is running
+// keep the active pointer stable, and share concurrent updates across tabs.
+let syncing;
+let promoting;
+function syncBuild() {
+  return syncing ??= Promise.resolve(promoting).then(stageBuild).finally(() => { syncing = null; });
+}
+function navigationBuild() {
+  if (syncing) return readMeta('active.json');
+  return promoting ??= promoteIfReady()
+    .catch(() => readMeta('active.json'))
+    .finally(() => { promoting = null; });
+}
+
 /** Fetch+stage a complete build; on any asset failure the stage is dropped. */
-async function syncBuild() {
-  const response = await fetch(MANIFEST, { cache: 'no-store' });
+async function stageBuild() {
+  const response = await fetch(MANIFEST, { cache: 'no-store', redirect: 'error' });
   if (!response.ok) return;
   const manifest = await response.json();
   if (!manifestOk(manifest)) return;
@@ -79,8 +95,9 @@ async function syncBuild() {
   const cache = await caches.open(name);
   try {
     await cache.addAll(
-      manifest.assets.map((p) => new Request(urlFor(p), { cache: 'reload' })),
+      manifest.assets.map((p) => new Request(urlFor(p), { cache: 'reload', redirect: 'error' })),
     );
+    if (!(await buildComplete(manifest))) throw new Error('asset_mismatch');
     // `response` was consumed by .json() — store a fresh copy of the manifest.
     await cache.put(
       urlFor(MANIFEST),
@@ -88,21 +105,30 @@ async function syncBuild() {
         headers: { 'content-type': 'application/json' },
       }),
     );
+    await writeMeta('staged.json', manifest);
   } catch {
     // An incomplete update retains the prior build — the partial cache goes.
     await caches.delete(name);
     return;
   }
-  await writeMeta('staged.json', manifest);
   const clients = await self.clients.matchAll();
   for (const client of clients)
     client.postMessage({ type: 'buildStaged', buildId: manifest.buildId });
 }
 
+async function matchesAsset(response, entry) {
+  if (!response?.ok || !entry) return false;
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength !== entry.size) return false;
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('') === entry.sha256;
+}
+
 async function buildComplete(manifest) {
   const cache = await caches.open(PREFIX + manifest.buildId);
-  for (const path of manifest.assets)
-    if (!(await cache.match(urlFor(path)))) return false;
+  for (const path of manifest.assets) {
+    if (!(await matchesAsset(await cache.match(urlFor(path)), manifest.integrity[path]))) return false;
+  }
   return true;
 }
 
@@ -115,7 +141,11 @@ async function promoteIfReady() {
   const staged = await readMeta('staged.json');
   const active = await readMeta('active.json');
   if (!staged || staged.buildId === active?.buildId) return active;
-  if (!(await buildComplete(staged))) return active;
+  // Older workers staged by URL alone. Never promote an unverified cache.
+  if (!manifestOk(staged) || !(await buildComplete(staged))) {
+    await deleteMeta('staged.json');
+    return active;
+  }
   await writeMeta('previous.json', active);
   await writeMeta('active.json', staged);
   await deleteMeta('staged.json');
@@ -139,23 +169,20 @@ async function serveFrom(manifest, url) {
   return (await cache.match(url)) ?? null;
 }
 
-async function onNavigate(request) {
-  const sync = syncBuild().catch(() => undefined);
-  const active = await promoteIfReady().catch(() => readMeta('active.json'));
+async function onNavigate(request, active) {
+  let document = 'index.html';
+  if (active) {
+    const url = new URL(request.url);
+    document = active.assets.find((path) => path.endsWith('.html') && urlFor(path) === url.origin + url.pathname) ?? document;
+    const hit = await serveFrom(active, urlFor(document));
+    if (hit) return hit;
+  }
   try {
     const response = await fetch(request);
-    await sync;
-    return response;
-  } catch {
-    const build = active ?? (await readMeta('active.json'));
-    if (build) {
-      const hit =
-        (await serveFrom(build, urlFor('index.html'))) ??
-        (await serveFrom(build, request.url));
-      if (hit) return hit;
-    }
-    return new Response('offline', { status: 503 });
-  }
+    // Eviction must not pair a new document with the old asset cache.
+    if (!active || await matchesAsset(response.clone(), active.integrity?.[document])) return response;
+  } catch { /* unavailable offline */ }
+  return new Response('offline', { status: 503 });
 }
 
 async function onAsset(request) {
@@ -165,7 +192,10 @@ async function onAsset(request) {
     if (hit) return hit;
   }
   try {
-    return await fetch(request);
+    const response = await fetch(request);
+    const path = active?.assets.find((asset) => urlFor(asset) === request.url);
+    if (!path || await matchesAsset(response.clone(), active.integrity?.[path])) return response;
+    return new Response('', { status: 503 });
   } catch {
     // Last resort: the retained previous build may still hold the asset.
     const previous = await readMeta('previous.json');
@@ -193,7 +223,9 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   if (new URL(request.url).origin !== self.location.origin) return;
   if (request.mode === 'navigate') {
-    event.respondWith(onNavigate(request));
+    const ready = navigationBuild();
+    event.respondWith(ready.then((active) => onNavigate(request, active)));
+    event.waitUntil(ready.then(syncBuild).catch(() => undefined));
     return;
   }
   event.respondWith(onAsset(request));

@@ -1,4 +1,4 @@
-import type { CatalogSnapshot, CrawledItem } from '../../contracts/generated/dto';
+import type { CatalogBundle, CatalogSnapshot, CrawledItem } from '../../contracts/generated/dto';
 import { readRepository, reviewBundleText, type BundleReviewer } from '../catalog/bundle';
 import { configuredR2Base, r2Transport } from '../catalog/r2Transport';
 
@@ -17,7 +17,7 @@ async function cacheStore(value?: Cache): Promise<Cache | null> {
       const tx = db.transaction('bundles', value ? 'readwrite' : 'readonly');
       const request = value ? tx.objectStore('bundles').put(value, 'current') : tx.objectStore('bundles').get('current');
       tx.oncomplete = () => { db.close(); resolve(value ?? (request.result as Cache | undefined) ?? null); };
-      tx.onerror = () => { db.close(); reject(new Error('catalog_cache_failed')); };
+      tx.onabort = tx.onerror = () => { db.close(); reject(new Error('catalog_cache_failed')); };
     };
   });
 }
@@ -25,22 +25,21 @@ export interface LoadedCatalog {
   snapshot: CatalogSnapshot;
   /** Reviewed bundle items, sent to Rust as the re-validated reference side channel. */
   listings: CrawledItem[];
+  createdAt: string;
   cached: boolean;
   cacheFailed: boolean;
 }
-function bundleItems(text: string): CrawledItem[] {
-  try {
-    const value = JSON.parse(text) as { items?: unknown };
-    return Array.isArray(value.items) ? (value.items as CrawledItem[]) : [];
-  } catch { return []; }
-}
-function requireSnapshot(read: Awaited<ReturnType<typeof reviewBundleText>>): CatalogSnapshot {
+function reviewedCatalog(text: string, read: Awaited<ReturnType<typeof reviewBundleText>>, cached = false): LoadedCatalog {
   if (read.status !== 'reviewed' || read.review.quarantined || !read.review.snapshot) throw new Error('catalog_invalid');
-  return read.review.snapshot;
+  // Both fields come from the exact bytes reviewed by Rust, including on fallback.
+  const { items, manifest } = JSON.parse(text) as CatalogBundle;
+  const snapshot = read.review.snapshot;
+  if (!Array.isArray(items) || (!items.length && snapshot.variants.length)) throw new Error('catalog_listings_missing');
+  return { snapshot, listings: items, createdAt: manifest.createdAt, cached, cacheFailed: false };
 }
 export async function localCatalog(text: string, reviewer: BundleReviewer): Promise<LoadedCatalog> {
   if (!LOCAL_IMPORT_ALLOWED) throw new Error('local_import_disabled');
-  return { snapshot: requireSnapshot(await reviewBundleText(text, reviewer)), listings: bundleItems(text), cached: false, cacheFailed: false };
+  return reviewedCatalog(text, await reviewBundleText(text, reviewer));
 }
 export async function loadCatalog(reviewer: BundleReviewer): Promise<LoadedCatalog> {
   if (!R2_BASE) throw new Error('catalog_not_configured');
@@ -52,16 +51,12 @@ export async function loadCatalog(reviewer: BundleReviewer): Promise<LoadedCatal
     return reply;
   }, reviewer);
   if (read.status === 'reviewed' && !read.review.quarantined && read.review.snapshot) {
-    let cacheFailed = false;
-    try { await cacheStore({ base: R2_BASE, text: bundleText }); } catch { cacheFailed = true; }
-    const listings = bundleItems(bundleText);
-    // The reviewed snapshot came from these same bytes; an empty side channel
-    // would silently hide every reference item, so refuse instead.
-    if (listings.length === 0 && read.review.snapshot.variants.length > 0) throw new Error('catalog_listings_missing');
-    return { snapshot: read.review.snapshot, listings, cached: false, cacheFailed };
+    const catalog = reviewedCatalog(bundleText, read);
+    try { await cacheStore({ base: R2_BASE, text: bundleText }); } catch { catalog.cacheFailed = true; }
+    return catalog;
   }
   // A previous R2 snapshot is only a cache, and is revalidated before use.
   const cached = await cacheStore().catch(() => null);
-  if (cached?.base === R2_BASE) return { snapshot: requireSnapshot(await reviewBundleText(cached.text, reviewer)), listings: bundleItems(cached.text), cached: true, cacheFailed: false };
+  if (cached?.base === R2_BASE) return reviewedCatalog(cached.text, await reviewBundleText(cached.text, reviewer), true);
   throw new Error('catalog_unavailable');
 }

@@ -182,8 +182,6 @@
   word-break: keep-all;
 }
 .space-empty-reselect { border-radius: var(--zari-radius-pill); }
-.space-row-deferred { content-visibility: auto; contain-intrinsic-size: auto 28rem; }
-.space-results > li.space-row-spacer { padding-block: 0; border: 0; }
 @media (min-width: 64rem) {
   .space-empty-reselect { display: none; }
 }
@@ -352,3 +350,13 @@
 .sf-more-options-panel { display: grid; gap: var(--zari-space-6); padding: 0 0 var(--zari-space-6); }
 .sf-card:focus { outline: none; }
 .sf-card:focus-visible { outline: var(--zari-focus-width) solid var(--zari-focus-ring); outline-offset: var(--zari-focus-width); }
+.sf-catalog, .sf-search-progress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--zari-space-2) var(--zari-space-4);
+  margin-bottom: var(--zari-space-4);
+  color: var(--zari-text-secondary);
+  word-break: keep-all;
+}
+.sf-search-progress p { margin: 0; }

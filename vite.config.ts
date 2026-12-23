@@ -25,16 +25,15 @@ function buildManifestPlugin(): Plugin {
     },
     closeBundle() {
       const outDir = resolve(config.root, config.build.outDir);
-      const files: { path: string; sha256: string }[] = [];
+      const files: { path: string; sha256: string; size: number }[] = [];
       const walk = (dir: string, prefix: string) => {
         for (const name of readdirSync(dir)) {
           const full = join(dir, name);
           if (statSync(full).isDirectory()) walk(full, `${prefix}${name}/`);
-          else
-            files.push({
-              path: `${prefix}${name}`,
-              sha256: hash(readFileSync(full)),
-            });
+          else if (!name.endsWith('.map') && name !== 'zari-build.json') {
+            const bytes = readFileSync(full);
+            files.push({ path: `${prefix}${name}`, sha256: hash(bytes), size: bytes.length });
+          }
         }
       };
       walk(outDir, '');
@@ -46,6 +45,7 @@ function buildManifestPlugin(): Plugin {
         buildId,
         builtAt: new Date().toISOString(),
         assets: files.map((f) => f.path),
+        integrity: Object.fromEntries(files.map(({ path, sha256, size }) => [path, { sha256, size }])),
       });
       // The manifest itself stays out of its own asset list — the service
       // worker fetches it with cache: 'no-store' and stores it explicitly.
@@ -63,7 +63,7 @@ export default defineConfig(({ mode }) => ({
   worker: { format: 'es' },
   build: {
     target: 'es2022',
-    sourcemap: true,
+    sourcemap: false,
     modulePreload: {
       resolveDependencies(_filename, deps) {
         return deps.filter((dep) => !dep.includes('SpatialView') && !dep.includes('spatial3d'));

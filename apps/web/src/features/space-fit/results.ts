@@ -1,4 +1,4 @@
-import type { CrawlSite, SpaceFitBlock, SpaceFitCandidate } from '../../contracts/generated/dto';
+import type { CrawlSite, Offer, SpaceFitBlock, SpaceFitCandidate } from '../../contracts/generated/dto';
 
 export const UNKNOWN_PRICE_COPY = '가격은 파는 곳에서 봐 주세요';
 
@@ -69,6 +69,24 @@ export function totalQuantityText(candidate: SpaceFitCandidate): string {
   return totalQuantity(candidate).toString();
 }
 
+/** A quantity describes this placement, not a guaranteed fit or a maximum. */
+export function quantityLine(candidate: SpaceFitCandidate): string {
+  const count = totalQuantityText(candidate);
+  const checks = Object.values(candidate.checks);
+  if (checks.includes('fail')) return '배치 조건을 다시 확인해 주세요';
+  if (candidate.unconfirmed || candidate.dimensionProvenance !== 'confirmed' ||
+      candidate.blocks.some((block) => block.dimensions.provenance !== 'confirmed') ||
+      candidate.checks.outer !== 'pass' || checks.includes('unknown')) {
+    return `입력한 크기 기준으로 ${count}개가 예상돼요`;
+  }
+  return `외경 기준으로 ${count}개를 놓을 수 있어요`;
+}
+
+export function dimensionLabel(block: SpaceFitBlock): string {
+  if (block.dimensions.provenance === 'confirmed') return '확인된 치수';
+  return block.dimensions.origin === 'imageOcr' ? '사진에서 읽은 참고 치수' : '참고 치수';
+}
+
 /**
  * Least leftover space first: occupied volume descending (BigInt), then
  * confirmed dimensions before reference ones, then the stable candidate id.
@@ -92,7 +110,7 @@ export function mergeCandidates(
 }
 
 export interface PriceLine {
-  /** priced: per-unit and total; listing: the listing's own price, quantity unknown. */
+  /** priced: total with optional unit price; listing: quantity unknown. */
   kind: 'priced' | 'listing' | 'unknown';
   text: string;
 }
@@ -103,12 +121,12 @@ function formatKrw(value: bigint): string {
 
 /**
  * Total price for one block: ceil(quantity / packQuantity) packs. Null when
- * the pack price, pack quantity or unit price is unknown, so callers never
- * invent an amount.
+ * the pack price or pack quantity is unknown. A fractional unit price does
+ * not affect the amount for whole packs.
  */
 export function blockTotalKrw(block: SpaceFitBlock): bigint | null {
   const price = block.price;
-  if (price.state !== 'known' || price.packQuantity === null || price.unitPriceKrw === null) return null;
+  if (price.state !== 'known' || price.packQuantity === null) return null;
   const packQuantity = BigInt(price.packQuantity);
   if (packQuantity <= 0n) return null;
   const quantity = BigInt(block.quantity);
@@ -116,26 +134,19 @@ export function blockTotalKrw(block: SpaceFitBlock): bigint | null {
   return packs * BigInt(price.packPriceKrw);
 }
 
-/**
- * Per-unit and total prices are shown only when the pack price, pack quantity
- * and unit price are all known; the total is ceil(quantity / packQuantity)
- * packs, never guessed. A listing price without a pack quantity is shown as
- * the listing's own price; no per-unit price is derived from it.
- */
 export function priceLine(block: SpaceFitBlock): PriceLine {
   const total = blockTotalKrw(block);
   const price = block.price;
-  if (total !== null && price.state === 'known' && price.unitPriceKrw !== null) {
+  if (total !== null && price.state === 'known') {
+    const unit = price.unitPriceKrw === null ? '' : `한 개 ${formatKrw(BigInt(price.unitPriceKrw))}원 · `;
     return {
       kind: 'priced',
-      text: `한 개 ${formatKrw(BigInt(price.unitPriceKrw))}원 · 다 해서 ${formatKrw(total)}원`,
+      text: `${unit}다 해서 ${formatKrw(total)}원`,
     };
   }
   if (price.state === 'known' && price.packQuantity === null) {
     return { kind: 'listing', text: SPACE_FIT_COPY.listingPrice(formatKrw(BigInt(price.packPriceKrw))) };
   }
-  // copy-todo: a known pack quantity that does not divide the pack price has
-  // no approved wording yet, so it keeps the approved fallback.
   return { kind: 'unknown', text: UNKNOWN_PRICE_COPY };
 }
 
@@ -151,6 +162,28 @@ export function sellerLabel(source: CrawlSite | null): string | null {
   return null;
 }
 
+/** source describes the listing. sellerId identifies the offer selected by Rust. */
+export function sellerSite(block: SpaceFitBlock): CrawlSite | null {
+  if (block.sellerId === 'seller-muji') return 'muji';
+  if (block.sellerId === 'seller-daiso') return 'daiso';
+  return block.sellerId === null ? block.source : null;
+}
+
+/** The URL list is allowlisted but unordered. Never substitute another offer's URL. */
+export function sellerUrl(block: SpaceFitBlock, offers: Offer[]): string | null {
+  const available = offers.filter((offer) =>
+    offer.variantId === block.variantId && offer.sellerId === block.sellerId &&
+    !(offer.inventory.state === 'known' && offer.inventory.value === 'outOfStock'));
+  const priced = available.filter((offer) => offer.packPrice.state === 'known');
+  const matches = (priced.length ? priced : available).filter((offer) => {
+    if (block.price.state === 'unknown') return offer.packPrice.state !== 'known';
+    if (offer.packPrice.state === 'known') return offer.packPrice.value === block.price.packPriceKrw;
+    return block.price.basis === 'reference' && block.source !== null && sellerSite(block) === block.source;
+  });
+  const url = matches.length === 1 ? matches[0]?.url : null;
+  return url?.state === 'known' && block.urls.includes(url.value) ? url.value : null;
+}
+
 export interface DistinctMeta {
   seller: string | null;
   category: string | null;
@@ -161,7 +194,7 @@ export function distinctMeta(candidate: SpaceFitCandidate): DistinctMeta[] {
   const seen = new Set<string>();
   const entries: DistinctMeta[] = [];
   for (const block of candidate.blocks) {
-    const seller = sellerLabel(block.source);
+    const seller = sellerLabel(sellerSite(block));
     const category = block.category.label?.trim() || null;
     if (seller === null && category === null) continue;
     const key = `${seller ?? ''}\u0000${category ?? ''}`;

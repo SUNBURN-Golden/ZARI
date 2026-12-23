@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { SpaceFitCandidate, SpaceFitInput, SpaceFitPage } from '../../contracts/generated/dto';
+import type { SpaceFitInput, SpaceFitPage } from '../../contracts/generated/dto';
 import { validateSpaceFitPage } from '../../contracts/generated/validators.mjs';
 import { readBundleFile, workerReviewer } from '../catalog/bundle';
 import { LOCAL_IMPORT_ALLOWED, loadCatalog, localCatalog, type LoadedCatalog } from './catalog';
@@ -10,7 +10,7 @@ import {
   emptyReason,
   facetOptions,
   filterCandidates,
-  needsMixedStep,
+  combinationBatch,
   parseViewState,
   serializeViewState,
   sortCandidates,
@@ -28,6 +28,8 @@ import {
 } from './clearance';
 import '../easy/easy.css';
 import './space-fit.css';
+type ResultPage = SpaceFitPage & { catalog: LoadedCatalog; clearance: ClearanceMm };
+const catalogDate = new Intl.DateTimeFormat('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
 const DRAFT_KEY = 'zari.space-fit.v1';
 const LABELS = ['가로', '깊이', '높이'];
 const SORT_OPTIONS: { key: SortKey; label: string }[] = [
@@ -54,16 +56,13 @@ export function SpaceFit() {
   const [error, setError] = useState('');
   const [invalidAxis, setInvalidAxis] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
-  const [stale, setStale] = useState(false);
-  const [loaded, setLoaded] = useState<LoadedCatalog | null>(null);
-  const [page, setPage] = useState<SpaceFitPage | null>(null);
-  // The clearance belongs to the search that produced the visible page.
-  const [pageClearance, setPageClearance] = useState<ClearanceMm>(DEFAULT_CLEARANCE_MM);
+  const [staleReason, setStaleReason] = useState<'dimensions' | 'catalog' | 'clearance' | null>(null);
+  const stale = staleReason !== null;
+  const [imported, setImported] = useState<LoadedCatalog | null>(null);
+  const [page, setPage] = useState<ResultPage | null>(null);
   const [clearance, setClearance] = useState<ClearanceMm>(initialClearance);
   const [loadFailed, setLoadFailed] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [singles, setSingles] = useState<SpaceFitCandidate[]>([]);
-  const [combinations, setCombinations] = useState<SpaceFitCandidate[]>([]);
   const [storageError, setStorageError] = useState(false);
   const [localLabel, setLocalLabel] = useState('');
   const [view, setView] = useState<ViewState>(() => parseViewState(location.hash));
@@ -73,11 +72,10 @@ export function SpaceFit() {
   const worker = useRef<Worker | null>(null);
   const revision = useRef(0);
   const summary = useRef<HTMLHeadingElement | null>(null);
-  const combinationsRef = useRef<SpaceFitCandidate[]>([]);
   // Only the first page of a search moves focus; page appends must not steal it.
   const moveFocus = useRef(false);
   const fields = useRef<(HTMLInputElement | null)[]>([]);
-  const allResults = useMemo(() => mergeCandidates(singles, combinations), [singles, combinations]);
+  const allResults = useMemo(() => page ? mergeCandidates(page.singles, page.combinations) : [], [page]);
   const facets = useMemo(() => facetOptions(allResults), [allResults]);
   // Filtering and sorting only reorder the worker's candidates; fit stays in Rust.
   const shown = useMemo(() => sortCandidates(filterCandidates(allResults, view), view.sort), [allResults, view]);
@@ -85,15 +83,14 @@ export function SpaceFit() {
   const reason = emptyReason({ hasPage: page !== null, loadFailed, stopped, total: allResults.length, shown: shown.length });
   const applyView = (next: ViewState) => {
     setView(next);
-    setStopped(false);
     // The root path canonicalizes to #/space-fit so a shared view link opens
     // Space Fit even when this device last used expert mode.
     const current = location.hash.split('?')[0] ?? '';
     const path = current && current !== '#/' ? current : '#/space-fit';
     // replaceState keeps filter changes out of history and fires no hashchange.
     history.replaceState(null, '', serializeViewState(path, next));
-    const count = sortCandidates(filterCandidates(allResults, next), next.sort).length;
-    setFilterStatus(count === 0 ? (allResults.length === 0 ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty) : `이 자리에 맞는 수납함 ${count}개를 찾았어요`);
+    const count = filterCandidates(allResults, next).length;
+    setFilterStatus(count === 0 ? (allResults.length === 0 ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty) : `수납함 배치 후보 ${count}개를 찾았어요`);
   };
   const stop = () => { worker.current?.terminate(); worker.current = null; revision.current += 1; setBusy(false); setAutoStepping(false); };
   useEffect(() => () => { worker.current?.terminate(); revision.current += 1; }, []);
@@ -120,7 +117,7 @@ export function SpaceFit() {
     node.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
   }, [reason]);
   const edit = (index: number, value: string) => {
-    stop(); setStale(true); setError(''); setInvalidAxis(null); setStopped(false);
+    stop(); setStaleReason('dimensions'); setError(''); setInvalidAxis(null); setStopped(false);
     setSpace((old) => old.map((s,i) => i === index ? value : s) as [string,string,string]);
   };
   /**
@@ -128,68 +125,77 @@ export function SpaceFit() {
    * a clearance re-run, which keeps the results screen (and the pressed chip)
    * mounted so focus never leaves it.
    */
-  const runSearch = async ({ moveFocus: focusSummary, clearanceMm = clearance }: { moveFocus: boolean; clearanceMm?: ClearanceMm }) => {
+  const runSearch = async ({ moveFocus: focusSummary, clearanceMm = clearance, refresh = false }: {
+    moveFocus: boolean; clearanceMm?: ClearanceMm; refresh?: boolean;
+  }) => {
     stop(); const current = revision.current;
     const keepPage = !focusSummary && page !== null;
     setBusy(true); setError(''); setInvalidAxis(null); setLoadFailed(false); setStopped(false);
     // A clearance re-run keeps the old rows until its first page replaces them,
     // so the summary never flashes the empty text while it recomputes.
-    if (!keepPage) { setPage(null); setSingles([]); setCombinations([]); }
-    combinationsRef.current = []; setFilterStatus('');
+    if (keepPage) setStaleReason(refresh ? 'catalog' : 'clearance');
+    else setPage(null);
+    setFilterStatus('');
     moveFocus.current = focusSummary;
     let catalog: LoadedCatalog;
     try {
-      catalog = loaded ?? await loadCatalog(workerReviewer());
+      // Explicit searches and refreshes check the repository again. A clearance
+      // change can reuse this page's data unless the last check failed.
+      const reuse = keepPage && !refresh && !page.catalog.cached;
+      catalog = imported ?? (reuse ? page.catalog : await loadCatalog(workerReviewer()));
     } catch {
       // The catalog itself is unavailable: this is a distinct empty state from
       // a search that ran and found nothing, so no role=alert is emitted.
-      if (revision.current === current) { setBusy(false); setLoadFailed(true); }
+      if (revision.current === current) {
+        setBusy(false);
+        if (keepPage) setError('상품 자료를 새로 받지 못했어요. 연결을 확인한 뒤 다시 찾아 주세요.');
+        else setLoadFailed(true);
+      }
       return;
     }
     if (revision.current !== current) return;
-    setLoaded(catalog); setStale(false);
     try {
       const next = new Worker(new URL('../../worker/spaceFitWorker.ts', import.meta.url), { type: 'module' });
       worker.current = next;
       let firstPage = true;
-      // Bounded automatic steps toward two-product mixes (see needsMixedStep).
-      let autoSteps = 0;
-      // The first page of this search replaces any rows kept from the last one.
-      let appended = false;
+      let moreInBatch = combinationBatch();
       next.onerror = () => { if (current === revision.current) { stop(); setError('계산하지 못했어요. 다시 찾아 주세요.'); } };
       next.onmessage = (message: MessageEvent<{ ok: boolean; json?: string; code?: string }>) => {
         if (revision.current !== current) return;
         if (!message.data.ok || !message.data.json) {
-          setBusy(false);
+          stop();
           const axisMatch = /^space_axis_([012])$/.exec(message.data.code ?? '');
-          setAutoStepping(false);
           if (axisMatch) {
             const axis = Number(axisMatch[1]); setInvalidAxis(axis); fields.current[axis]?.focus();
             setError(`${LABELS[axis]}를 0.1~1000cm, 소수 한 자리까지 적어 주세요.`);
           } else setError('계산하지 못했어요. 다시 찾아 주세요.');
-          next.terminate(); worker.current = null; return;
+          return;
         }
         try {
           const result: unknown = JSON.parse(message.data.json);
           if (!validateSpaceFitPage(result) || result.inputRevision !== String(current) || result.catalogDigest !== catalog.snapshot.catalogDigest) throw new Error('stale_result');
+          const accepted = { ...result, catalog, clearance: clearanceMm };
           if (firstPage) {
-            setPageClearance(clearanceMm);
             firstPage = false;
+            setPage(accepted);
+            setStaleReason(null);
+            setBusy(false);
+          } else {
+            setPage((old) => old?.inputRevision === accepted.inputRevision ? {
+              ...accepted,
+              singles: [...old.singles, ...accepted.singles],
+              combinations: [...old.combinations, ...accepted.combinations],
+            } : old);
           }
-          const combined = [...combinationsRef.current, ...result.combinations];
-          const replace = !appended;
-          appended = true;
-          combinationsRef.current = combined;
-          setPage(result); setSingles((old) => replace ? result.singles : [...old, ...result.singles]); setCombinations(combined);
-          // One auto-step per response, behind the same revision guard. The busy
-          // status stays up until the sequence stops, and focus already moved
-          // once on the first page.
-          setBusy(false);
-          if (needsMixedStep(result.combinationsComplete, combined, autoSteps)) {
-            autoSteps += 1;
+          if (result.combinationsComplete) {
+            stop();
+          } else if (moreInBatch(result.combinations)) {
             setAutoStepping(true);
             next.postMessage({ type: 'next', budget: 1000 });
-          } else setAutoStepping(false);
+          } else {
+            moreInBatch = combinationBatch();
+            setAutoStepping(false);
+          }
         } catch { stop(); setError('결과를 읽지 못했어요. 다시 찾아 주세요.'); }
       };
       const input: SpaceFitInput = { schemaVersion: 1, inputRevision: String(current), space, catalog: catalog.snapshot, clearanceMm: [clearanceMm, clearanceMm, clearanceMm], listings: catalog.listings };
@@ -219,26 +225,26 @@ export function SpaceFit() {
     // A reset that changes clearance repeats the search with the new value.
     if (page) void runSearch({ moveFocus: false, clearanceMm: DEFAULT_CLEARANCE_MM });
   };
+  const continueSearch = () => {
+    if (!worker.current || busy || autoStepping || stale) return;
+    setAutoStepping(true);
+    worker.current.postMessage({ type: 'next', budget: 1000 });
+  };
   const stopByUser = () => {
-    // A stopped clearance re-run leaves the old page; mark it stale so it is not shown as current.
-    if (page && clearance !== pageClearance) setStale(true);
     stop();
-    // With a page shown the results stay; only the status line changes.
     setStopped(true);
   };
   const importLocal = async (file: File) => {
-    stop(); const current = revision.current; setError(''); setStale(true); setStopped(false); setLoadFailed(false);
+    stop(); const current = revision.current; setError(''); setStaleReason('catalog'); setStopped(false); setLoadFailed(false);
     try {
       const read = await readBundleFile(file);
       if (!('text' in read)) throw new Error('file_large');
       const catalog = await localCatalog(read.text, workerReviewer());
       if (current !== revision.current) return;
-      setLoaded(catalog); setLocalLabel(file.name);
+      setImported(catalog); setLocalLabel(file.name);
     } catch { if (current === revision.current) setError('상품 파일을 읽지 못했어요. 올바른 치수 번들 파일을 골라 주세요.'); }
   };
-  const summaryText = shown.length === 0
-    ? (reason === 'noFit' ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty)
-    : `이 자리에 맞는 수납함 ${shown.length}개를 찾았어요`;
+  const summaryText = reason === 'noFit' ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty;
   return <div className="easy-shell space-fit-shell">
     <header className="easy-header"><span className="easy-brand">ZARI</span></header>
     <main className="easy-main space-fit-main">
@@ -262,21 +268,36 @@ export function SpaceFit() {
         <p>찾기를 멈췄어요. 입력은 그대로 있어요.</p>
         <button type="button" className="space-empty-action" onClick={() => void runSearch({ moveFocus: true })}>맞는 수납함 찾기</button>
       </div>}
-      <p role="status" aria-live="polite">{busy ? '들어갈 수 있는지 맞춰 보고 있어요.' : stopped && page ? '찾기를 멈췄어요. 입력은 그대로 있어요.' : stale && page ? '크기를 바꿨어요. 다시 찾아 주세요.' : ''}</p>
+      <p role="status" aria-live="polite">{busy ? '들어갈 수 있는지 맞춰 보고 있어요.' : stopped && page ? '찾기를 멈췄어요. 입력은 그대로 있어요.' : ''}</p>
       {(busy || autoStepping) && <button type="button" onClick={stopByUser}>찾기 멈추기</button>}
       {page && <section className="sf-results" aria-labelledby="space-summary" aria-busy={busy} data-stale={stale}>
+        {stale && <p role="status">
+          {staleReason === 'dimensions' ? '크기를 바꿨어요.' : staleReason === 'catalog' ? '이전 상품 자료로 찾은 결과예요.' : '이전 결과예요.'}
+          {page.clearance !== clearance && ` 여유 틈은 ${clearanceLabel(page.clearance)}였어요.`}
+          {!busy && ' 다시 찾아 주세요.'}
+        </p>}
         <p className="space-visually-hidden" role="status" aria-live="polite" aria-atomic="true">{filterStatus}</p>
         <h2 id="space-summary" ref={summary} className="sf-summary" tabIndex={-1} aria-live="polite" aria-atomic="true">
-          {shown.length === 0 ? summaryText : <>이 자리에 맞는 수납함 <span aria-live="off">{shown.length}</span>개를 찾았어요</>}
+          {shown.length === 0 ? summaryText : <>수납함 배치 후보 <span aria-live="off">{shown.length}</span>개를 찾았어요</>}
         </h2>
         <p className="sf-notice">{REFERENCE_NOTICE}</p>
+        <div className="sf-catalog">
+          <span>상품 자료 기준 <time dateTime={page.catalog.createdAt}>{catalogDate.format(new Date(page.catalog.createdAt))}</time></span>
+          {!imported && <button type="button" className="space-more" disabled={busy} onClick={() => void runSearch({ moveFocus: false, refresh: true })}>상품 자료 새로고침</button>}
+        </div>
+        {page.catalog.cached && <p role="status">새 자료를 받지 못해 이 기기에 저장한 이전 상품 자료를 쓰고 있어요.</p>}
+        {page.catalog.cacheFailed && <p role="status">새 상품 자료를 이 기기에 저장하지 못했어요.</p>}
+        {!page.combinationsComplete && <div className="sf-search-progress">
+          <p role="status">{autoStepping ? '조합을 더 찾고 있어요.' : '조합을 모두 찾지 못했어요. 지금까지 찾은 배치만 보여 드려요.'}</p>
+          {!stale && !stopped && !error && <button type="button" className="space-more" disabled={autoStepping || busy} onClick={continueSearch}>조합 더 찾기</button>}
+        </div>}
         {!busy && reason === 'filters' && <div className="space-empty" data-reason="filters">
           <div className="space-empty-actions">
             <button type="button" className="space-reset-inline" onClick={resetAll}>처음대로 돌리기</button>
           </div>
         </div>}
-        <SimpleResults key={`${page.inputRevision}-${view.sort}-${view.sellers.join(',')}`} candidates={shown} />
-        <p className="sf-footnote">문이 잘 열리는지, 넣고 빼기 편한지는 따로 살펴봐 주세요.</p>
+        <SimpleResults key={`${page.inputRevision}-${view.sort}-${view.sellers.join(',')}`} candidates={shown} offers={page.catalog.snapshot.offers} />
+        <p className="sf-footnote">설치할 수 있는지, 문이 잘 열리는지, 넣고 빼기 편한지, 무게를 견딜 수 있는지는 따로 확인해 주세요.</p>
         <MoreFilters view={view} facets={facets} clearance={clearance} onClearanceChange={chooseClearance} onChange={applyView} onReset={resetAll} />
       </section>}
       {LOCAL_IMPORT_ALLOWED && <details className="easy-details"><summary>개발용 상품 파일</summary><label>치수 번들 JSON<input type="file" accept="application/json,.json" onChange={(e) => { const file = e.target.files?.[0]; if (file) void importLocal(file); }} /></label>{localLabel && <p role="status">개발용 파일: {localLabel}. 실상품 확인 완료를 뜻하지 않아요.</p>}</details>}

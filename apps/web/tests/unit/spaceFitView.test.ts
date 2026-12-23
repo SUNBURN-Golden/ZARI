@@ -7,8 +7,7 @@ import {
   facetOptions,
   filterCandidates,
   isMixed,
-  needsMixedStep,
-  COMBINATION_CAP,
+  combinationBatch,
   parseViewState,
   serializeViewState,
   sortCandidates,
@@ -20,7 +19,6 @@ import {
   formatClearanceCm,
   parseClearance,
 } from '../../src/features/space-fit/clearance';
-import { FALLBACK_ROW_HEIGHT, WINDOW_OVERSCAN, WINDOW_THRESHOLD, windowRange } from '../../src/features/space-fit/windowing';
 
 function makeBlock(overrides: Partial<SpaceFitBlock> = {}): SpaceFitBlock {
   return {
@@ -33,7 +31,7 @@ function makeBlock(overrides: Partial<SpaceFitBlock> = {}): SpaceFitBlock {
     quantity: '1',
     urls: ['https://mujikorea.co.kr/products/1'],
     source: 'muji',
-    sellerId: 'seller-muji',
+    sellerId: overrides.source === undefined ? 'seller-muji' : overrides.source && `seller-${overrides.source}`,
     category: { hint: 'bin', label: null },
     price: { state: 'unknown' },
     dimensions: { provenance: 'reference', basis: 'high', origin: 'pageText' },
@@ -80,22 +78,21 @@ describe('space-fit view state', () => {
     expect(serializeViewState('#/space-fit', DEFAULT_VIEW)).toBe('#/space-fit');
   });
 
-  it('round-trips sort, sellers and types in canonical key order', () => {
-    const view = { sellers: ['muji', 'daiso'], types: ['수납함'], sort: 'price' as const };
+  it('round-trips sort and sellers in canonical key order', () => {
+    const view = { sellers: ['muji', 'daiso'], sort: 'price' as const };
     const hash = serializeViewState('#/', view);
-    expect(hash).toBe('#/?sort=price&seller=muji,daiso&type=%EC%88%98%EB%82%A9%ED%95%A8');
+    expect(hash).toBe('#/?sort=price&seller=muji,daiso');
     expect(parseViewState(hash)).toEqual(view);
   });
 
   it('omits defaults and ignores unknown or duplicate values', () => {
     expect(parseViewState('#/?sort=bogus&seller=muji,ikea,muji&type=수납함,,수납함')).toEqual({
       sellers: ['muji'],
-      types: ['수납함'],
       sort: 'leftover',
     });
-    const view = { sellers: ['daiso'], types: ['정리함'], sort: 'count' as const };
+    const view = { sellers: ['daiso'], sort: 'count' as const };
     const hash = serializeViewState('#/space-fit', view);
-    expect(hash).toBe('#/space-fit?sort=count&seller=daiso&type=%EC%A0%95%EB%A6%AC%ED%95%A8');
+    expect(hash).toBe('#/space-fit?sort=count&seller=daiso');
     expect(parseViewState(hash)).toEqual(view);
   });
 });
@@ -126,18 +123,12 @@ describe('space-fit filtering', () => {
     expect(filterCandidates(all, DEFAULT_VIEW)).toEqual(all);
   });
 
-  it('matches when any block matches the seller or type filter', () => {
-    expect(filterCandidates(all, { sellers: ['muji'], types: [], sort: 'leftover' })).toEqual([muji, both]);
-    expect(filterCandidates(all, { sellers: [], types: ['정리함'], sort: 'leftover' })).toEqual([daiso, both]);
-    expect(filterCandidates(all, { sellers: ['muji'], types: ['정리함'], sort: 'leftover' })).toEqual([both]);
-  });
-
-  it('compares trimmed category labels', () => {
-    const padded = makeCandidate({
-      id: 'padded',
-      blocks: [makeBlock({ variantId: 'v-padded', source: 'daiso', category: { hint: 'bin', label: ' 정리함 ' } })],
-    });
-    expect(filterCandidates([padded], { sellers: [], types: ['정리함'], sort: 'leftover' })).toEqual([padded]);
+  it('matches either seller in a mix and ignores legacy type filters', () => {
+    const view = parseViewState('#/space-fit?type=없는분류&seller=muji');
+    expect(filterCandidates(all, view)).toEqual([muji, both]);
+    expect(serializeViewState('#/space-fit', view)).toBe('#/space-fit?seller=muji');
+    expect(filterCandidates(all, parseViewState('#/space-fit?type=없는분류'))).toEqual(all);
+    expect(filterCandidates(all, { sellers: ['daiso'], sort: 'leftover' })).toEqual([daiso, both]);
   });
 });
 
@@ -172,6 +163,14 @@ describe('space-fit ordering', () => {
       .toEqual(['tie-big', 'tie-small']);
   });
 
+  it('sorts fractional unit prices by the whole-pack total', () => {
+    const pack = makeCandidate({ blocks: [makeBlock({ quantity: '6',
+      price: knownPrice({ packPriceKrw: '1000', packQuantity: '3', unitPriceKrw: null }) })] });
+    const other = priced('other', '2001');
+    expect(candidateTotalPrice(pack)).toBe(2000n);
+    expect(sortCandidates([other, pack], 'price')).toEqual([pack, other]);
+  });
+
   it('sorts by total quantity descending with the default tie-break', () => {
     const five = makeCandidate({ id: 'five', blocks: [makeBlock({ variantId: 'v-five', quantity: '5' })] });
     const three = makeCandidate({ id: 'three', blocks: [makeBlock({ variantId: 'v-three', quantity: '3' })] });
@@ -203,7 +202,7 @@ describe('space-fit ordering', () => {
 });
 
 describe('space-fit facets and mixed detection', () => {
-  it('lists known sellers in approved order and Korean-sorted type labels', () => {
+  it('lists only the selected sellers in approved order', () => {
     const candidate = makeCandidate({
       blocks: [
         makeBlock({ variantId: 'v1', source: 'daiso', category: { hint: 'bin', label: '정리함' } }),
@@ -218,7 +217,6 @@ describe('space-fit facets and mixed detection', () => {
         { value: 'muji', label: '무인양품' },
         { value: 'daiso', label: '다이소' },
       ],
-      types: ['수납함', '정리함'],
     });
   });
 
@@ -272,40 +270,21 @@ describe('space-fit empty reasons', () => {
   });
 });
 
-describe('space-fit windowing', () => {
-  it('keeps the first viewport plus overscan at the top of the list', () => {
-    expect(windowRange(0, 1000, 0, 500, 100, 20)).toEqual({ start: 0, end: 22 });
+describe('space-fit combination batches', () => {
+  const grid = makeCandidate();
+  const mixed = makeCandidate({ blocks: [makeBlock(), makeBlock({ variantId: 'other' })] });
+
+  it('keeps a separate mixed budget after more than 700 grids', () => {
+    const more = combinationBatch();
+    for (let i = 0; i < 19; i++) expect(more(Array(100).fill(grid))).toBe(true);
+    expect(more(Array(19).fill(mixed))).toBe(true);
+    expect(more([mixed])).toBe(false);
   });
 
-  it('moves the window with the scroll position and list offset', () => {
-    expect(windowRange(10000, 1000, 0, 500, 100, 20)).toEqual({ start: 0, end: 42 });
-    expect(windowRange(2000, 1000, 1000, 500, 100, 20)).toEqual({ start: 0, end: 24 });
-  });
-
-  it('clamps to the list length and handles an empty list or broken height', () => {
-    expect(windowRange(14000, 1000, 0, 500, 30, 20)).toEqual({ start: 8, end: 30 });
-    expect(windowRange(0, 1000, 0, 500, 0, 20)).toEqual({ start: 0, end: 0 });
-    expect(windowRange(0, 1000, 0, 0, 5, 20)).toEqual({ start: 0, end: 5 });
-    expect(WINDOW_THRESHOLD).toBe(1000);
-    expect(WINDOW_OVERSCAN).toBe(20);
-    expect(FALLBACK_ROW_HEIGHT).toBe(480);
-  });
-});
-
-describe('review fixes', () => {
-  it('keeps a type label containing a comma through the hash round trip', () => {
-    const view = { ...DEFAULT_VIEW, types: ['수납함, 정리함', '바구니'] };
-    const hash = serializeViewState('#/space-fit', view);
-    expect(parseViewState(hash).types).toEqual(['수납함, 정리함', '바구니']);
-  });
-  it('stops auto-steps at completion, the step limit, the cap or 20 mixed rows', () => {
-    const mixed = makeCandidate({ id: 'm', blocks: [makeBlock(), makeBlock({ variantId: 'crawl:muji:2:o00000002' })] });
-    const single = makeCandidate({ id: 's' });
-    expect(needsMixedStep(false, [single], 0)).toBe(true);
-    expect(needsMixedStep(true, [single], 0)).toBe(false);
-    expect(needsMixedStep(false, [single], 6)).toBe(false);
-    expect(needsMixedStep(false, Array.from({ length: COMBINATION_CAP }, () => single), 0)).toBe(false);
-    expect(needsMixedStep(false, Array.from({ length: 19 }, () => mixed), 0)).toBe(true);
-    expect(needsMixedStep(false, Array.from({ length: 20 }, () => mixed), 0)).toBe(false);
+  it('bounds both sparse mixed pages and grid-only searches', () => {
+    const grids = combinationBatch();
+    const mixedPages = combinationBatch();
+    for (let i = 1; i <= 20; i++) expect(grids([grid])).toBe(i < 20);
+    for (let i = 1; i <= 6; i++) expect(mixedPages([mixed])).toBe(i < 6);
   });
 });
