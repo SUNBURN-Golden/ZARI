@@ -36,7 +36,7 @@ function Card({ candidate, offers }: { candidate: SpaceFitCandidate; offers: Off
         {(!allUnknown || index === 0) && <p className="sf-price">{prices[index]!.text}</p>}
       </div>)}
       {total === null
-        ? <p className="sf-size">총 구매액을 비교할 수 없어요</p>
+        ? <p className="sf-price-note">총 구매액을 비교할 수 없어요</p>
         : distinct.length > 1 && <p className="sf-price">총 구매액 {formatKrw(total)}원</p>}
       <div className="sf-links">{distinct.map((block) => {
         const url = sellerUrl(block, offers);

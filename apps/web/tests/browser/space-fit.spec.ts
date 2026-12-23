@@ -56,6 +56,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   const first=singles.first();
   await expect(first.getByText(/입력한 크기 기준으로 \d+개가 예상돼요/)).toBeVisible();
   await expect(first.locator('.sf-size')).toContainText('참고 치수');
+  await expect(first.locator('.sf-price-note')).toHaveText('총 구매액을 비교할 수 없어요');
   await expect(page.locator('.sf-card', { hasText: /딱 들어가요|치수 미확인/ })).toHaveCount(0);
   await expect(page.locator('.sf-catalog time')).toHaveAttribute('datetime','2026-11-05T00:00:00Z');
   await expect(first.getByText('가격은 파는 곳에서 봐 주세요').first()).toBeVisible();
@@ -119,6 +120,7 @@ test('a catalog pack quantity shows a reference unit and total price',async({pag
   const priced=page.locator('.sf-price',{hasText:/^한 개 1,000원 · 다 해서 [\d,]+원$/});
   expect(await priced.count()).toBeGreaterThan(0);
   await expect(page.locator('.sf-combos .sf-card').first()).toContainText(/총 구매액 [\d,]+원/);
+  await expect(page.locator('.sf-price-note')).toHaveCount(0);
 });
 
 test('a listing price without pack quantity shows as the listing price only',async({page})=>{
