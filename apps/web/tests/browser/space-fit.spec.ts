@@ -17,8 +17,13 @@ async function importCatalog(page: import('@playwright/test').Page, file=catalog
 }
 async function search(page: import('@playwright/test').Page) {
   await page.getByRole('button',{name:'맞는 수납함 찾기',exact:true}).click();
-  await expect(page.locator('#space-summary')).toContainText(/수납함 배치 후보|고르신 내용에 맞는 수납함이 아직 없어요|이 자리에 맞는 수납함이 없어요/);
+  await expect(page.locator('#space-summary')).toContainText(/상품 \d+종|고르신 내용에 맞는 수납함이 아직 없어요|이 자리에 맞는 수납함이 없어요/);
   await expect(page.locator('#space-summary')).toBeFocused();
+}
+async function placementCount(page: import('@playwright/test').Page) {
+  const summary = await page.locator('#space-summary').textContent();
+  const counts = summary?.match(/방법 (\d+)개 · 조합 (\d+)개/);
+  return counts ? Number(counts[1]) + Number(counts[2]) : 0;
 }
 async function openMore(page: import('@playwright/test').Page) {
   const details=page.locator('.sf-more-options');
@@ -38,7 +43,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   await expect(page.getByRole('link',{name:'전문가 모드'})).toHaveCount(0);
   await importCatalog(page); await fill(page);
   await search(page);
-  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('상품 2종 · 한 종류로 놓는 방법 5개 · 조합 4개');
   await expect(page.getByText('치수 확인 중',{exact:false})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'조합 더 찾기'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'참고치'})).toHaveCount(0);
@@ -51,6 +56,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   const first=singles.first();
   await expect(first.getByText(/입력한 크기 기준으로 \d+개가 예상돼요/)).toBeVisible();
   await expect(first.locator('.sf-size')).toContainText('참고 치수');
+  await expect(first.locator('.sf-price-note')).toHaveText('총 구매액을 비교할 수 없어요');
   await expect(page.locator('.sf-card', { hasText: /딱 들어가요|치수 미확인/ })).toHaveCount(0);
   await expect(page.locator('.sf-catalog time')).toHaveAttribute('datetime','2026-11-05T00:00:00Z');
   await expect(first.getByText('가격은 파는 곳에서 봐 주세요').first()).toBeVisible();
@@ -85,7 +91,7 @@ test('combined placements, summary focus, no unmeasured or footer links, 더 보
   await fill(page,['200','200','40']);
   await expect(page.locator('.sf-results[data-stale=true]').getByText('크기를 바꿨어요. 다시 찾아 주세요.', { exact: true })).toBeVisible();
   await search(page);
-  await expect(page.locator('#space-summary')).toContainText(/수납함 배치 후보 \d+개를 찾았어요/);
+  await expect(page.locator('#space-summary')).toContainText(/상품 2종 · 한 종류로 놓는 방법 \d+개 · 조합 \d+개/);
   await expect(page.getByRole('button',{name:'수납함 더 보기',exact:true})).toBeVisible();
   await page.reload(); await expect(page.getByRole('textbox',{name:'가로',exact:true})).toHaveValue('200');
 });
@@ -113,6 +119,8 @@ test('a catalog pack quantity shows a reference unit and total price',async({pag
   await fill(page); await search(page);
   const priced=page.locator('.sf-price',{hasText:/^한 개 1,000원 · 다 해서 [\d,]+원$/});
   expect(await priced.count()).toBeGreaterThan(0);
+  await expect(page.locator('.sf-combos .sf-card').first()).toContainText(/총 구매액 [\d,]+원/);
+  await expect(page.locator('.sf-price-note')).toHaveCount(0);
 });
 
 test('a listing price without pack quantity shows as the listing price only',async({page})=>{
@@ -121,10 +129,11 @@ test('a listing price without pack quantity shows as the listing price only',asy
   const texts=(await prices.allTextContents()).map((t)=>t.trim());
   expect(texts.length).toBeGreaterThan(0);
   for(const text of texts) {
-    expect(text).toMatch(/^(19,900|29,900)원$/);
+    expect(text).toMatch(/^판매처 표시 가격 (19,900|29,900)원$/);
     expect(text).not.toMatch(/한 개|다 해서/);
   }
   const first=page.locator('.sf-card').first();
+  await expect(first.getByText('총 구매액을 비교할 수 없어요')).toBeVisible();
   await expect(first.getByText('글에서 찾은 가격이라 다를 수 있어요')).toHaveCount(0);
   await expect(page.getByText('몇 개 값인지는 파는 곳에서 봐 주세요')).toHaveCount(0);
   // Fixture products have no drawings, so the grey placeholder stays.
@@ -202,28 +211,28 @@ test('더 고르기 hides clearance, sort and seller filters and is keyboard acc
   await expect(page.getByRole('button',{name:'순서·가게 고르기'})).toHaveCount(0);
   await expect(page.locator('.space-chip-row')).toHaveCount(0);
   await expect(page.locator('.space-filter-column')).toHaveCount(0);
-  const price=details.getByRole('button',{name:'가격 싼 순',exact:true});
+  const price=details.getByRole('button',{name:'총 구매액이 적은 순',exact:true});
   await price.click();
   await expect(price).toHaveAttribute('aria-pressed','true');
   expect(await page.evaluate(()=>location.hash)).toContain('sort=price');
   await page.reload(); await importCatalog(page); await fill(page); await search(page);
   const reopened=await openMore(page);
-  await expect(reopened.getByRole('button',{name:'가격 싼 순',exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(reopened.getByRole('button',{name:'총 구매액이 적은 순',exact:true})).toHaveAttribute('aria-pressed','true');
 });
 
 test('seller filter in 더 고르기 announces the new count and reset restores the default',async({page})=>{
   await page.setViewportSize({width:390,height:844});
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
-  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('상품 2종 · 한 종류로 놓는 방법 5개 · 조합 4개');
   const details=await openMore(page);
   const chip=details.getByRole('button',{name:'무인양품',exact:true});
   await expect(chip).toHaveAttribute('aria-pressed','false');
   await chip.click();
   await expect(chip).toHaveAttribute('aria-pressed','true');
   // Every candidate in this fixture is sold by MUJI, so the count stays 9 and is announced.
-  await expect(page.locator('#space-summary')).toHaveText('수납함 배치 후보 9개를 찾았어요');
+  await expect(page.locator('#space-summary')).toHaveText('상품 2종 · 한 종류로 놓는 방법 5개 · 조합 4개');
   const status=page.locator('.sf-results .space-visually-hidden[role="status"]');
-  await expect(status).toHaveText('수납함 배치 후보 9개를 찾았어요');
+  await expect(status).toHaveText('상품 2종 · 한 종류로 놓는 방법 5개 · 조합 4개');
   await details.getByRole('button',{name:'처음대로 돌리기',exact:true}).click();
   await expect(chip).toHaveAttribute('aria-pressed','false');
   expect(await page.evaluate(()=>location.hash)).not.toContain('seller=');
@@ -257,8 +266,11 @@ test('auto-steps surface two-product combinations without pressing 조합 더 �
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page,['200','200','40']); await search(page);
   await expect(page.locator('.sf-results')).toHaveAttribute('aria-busy','false');
   await expect(page.getByRole('button',{name:'맞는 수납함 찾기',exact:true})).toBeEnabled();
-  await expect.poll(async()=>Number((await page.locator('#space-summary').textContent())?.match(/(\d+)개/)?.[1] ?? 0),{timeout:20000}).toBeGreaterThan(100);
+  await expect.poll(()=>placementCount(page),{timeout:20000}).toBeGreaterThan(100);
   await expect(page.locator('.sf-combos')).toBeVisible({timeout:20000});
+  const combo = page.locator('.sf-combos .sf-card').first();
+  await expect(combo.locator('.sf-item-name')).toHaveText([/\d+개$/, /\d+개$/]);
+  await expect(combo.locator('.sf-size').first()).toContainText(/옆으로 \d+개, 앞뒤로 \d+줄.*놓아요/);
   await expect(page.locator('.sf-combos .sf-name',{hasText:'+'}).first()).toBeVisible();
 });
 
@@ -296,7 +308,7 @@ test('처음대로 돌리기 in 더 고르기 restores the default view and clea
   await page.setViewportSize({width:1440,height:900});
   await page.goto('/#/space-fit'); await importCatalog(page); await fill(page); await search(page);
   const details=await openMore(page);
-  await details.getByRole('button',{name:'가격 싼 순',exact:true}).click();
+  await details.getByRole('button',{name:'총 구매액이 적은 순',exact:true}).click();
   await details.getByRole('button',{name:'2cm',exact:true}).click();
   await details.getByRole('button',{name:'처음대로 돌리기',exact:true}).click();
   await expect(details.getByRole('button',{name:'빈틈없이 꽉 차는 순',exact:true})).toHaveAttribute('aria-pressed','true');
@@ -339,6 +351,16 @@ async function holdSearch(page: import('@playwright/test').Page) {
     };
   });
 }
+
+test('a completed search releases the worker after its final page', async ({page}) => {
+  await page.goto('/#/space-fit'); await importCatalog(page); await fill(page);
+  await holdSearch(page);
+  await page.locator('.space-find').click();
+  await expect(page.locator('body')).toHaveAttribute('data-held','yes');
+  await page.evaluate(() => window.dispatchEvent(new Event('release-result')));
+  await expect(page.locator('#space-summary')).toContainText('조합 4개');
+  await expect(page.locator('body')).toHaveAttribute('data-terminated','yes');
+});
 
 test('stopping terminates the worker and ignores its late response',async({page})=>{
   await page.setViewportSize({width:390,height:844});
@@ -383,11 +405,10 @@ test('a large grid search reports partial results and continues on demand', asyn
   const more = page.getByRole('button',{name:'조합 더 찾기',exact:true});
   await expect(more).toBeEnabled();
   await expect(page.locator('.sf-search-progress')).toContainText('지금까지 찾은 배치만');
-  const count = page.locator('#space-summary span');
-  const before = Number(await count.textContent());
+  const before = await placementCount(page);
   expect(before).toBeGreaterThan(700);
   await more.click();
-  await expect.poll(async () => Number(await count.textContent())).toBeGreaterThan(before);
+  await expect.poll(() => placementCount(page)).toBeGreaterThan(before);
 });
 
 for(const width of [320,390,1440] as const) for(const theme of ['light','dark'] as const) test(`space fit results have no axe violations at ${width} ${theme}`,async({page})=>{

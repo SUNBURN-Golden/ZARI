@@ -13,7 +13,7 @@ export const SPACE_FIT_COPY = {
   /** Filters hide every result: the earlier approved summary. */
   filteredEmpty: '고르신 내용에 맞는 수납함이 아직 없어요',
   /** Listing price whose pack quantity is unknown: the price of the listing, never per unit. */
-  listingPrice: (priceText: string) => `${priceText}원`,
+  listingPrice: (priceText: string) => `판매처 표시 가격 ${priceText}원`,
   /** Under the unmeasured heading when more than the preview cap exist. */
   unmeasuredCapNote: '너무 많아서 200개까지만 먼저 보여드려요',
 } as const;
@@ -42,21 +42,36 @@ export function displayName(name: string): string {
   return name.replace(OPTION_SUFFIX, '').replace(DEFAULT_OPTION_SUFFIX, '');
 }
 
-/**
- * Row title. A single product is its display name alone: its quantity is the
- * big count line right below, so `{n}개` would repeat it. A combo keeps
- * `{name} {quantity}개 + …` because the per-product split is new information.
- */
+/** Keep each Rust grid, but buy whole packs once per variant. */
+export function productGroups(candidate: SpaceFitCandidate) {
+  const groups = new Map<string, { product: SpaceFitBlock; blocks: SpaceFitBlock[] }>();
+  for (const block of candidate.blocks) {
+    const group = groups.get(block.variantId);
+    if (!group) {
+      groups.set(block.variantId, { product: { ...block }, blocks: [block] });
+      continue;
+    }
+    group.blocks.push(block);
+    const product = group.product;
+    product.quantity = (BigInt(product.quantity) + BigInt(block.quantity)).toString();
+    if (product.sellerId !== block.sellerId || product.price.state !== 'known' ||
+        block.price.state !== 'known' || product.price.packQuantity !== block.price.packQuantity ||
+        product.price.packPriceKrw !== block.price.packPriceKrw) {
+      product.price = { state: 'unknown' };
+    }
+  }
+  return [...groups.values()];
+}
+
 export function rowTitle(candidate: SpaceFitCandidate): string {
-  const [only] = candidate.blocks;
-  if (candidate.blocks.length === 1 && only) return displayName(only.name);
+  const groups = productGroups(candidate);
+  if (groups.length === 1) return displayName(groups[0]!.product.name);
   return candidateTitle(candidate);
 }
 
-/** A combo is titled as `{name} {quantity}개 + …`, using display names. */
 export function candidateTitle(candidate: SpaceFitCandidate): string {
-  return candidate.blocks
-    .map((block) => `${displayName(block.name)} ${block.quantity}개`)
+  return productGroups(candidate)
+    .map(({ product }) => `${displayName(product.name)} ${product.quantity}개`)
     .join(' + ');
 }
 
@@ -115,7 +130,7 @@ export interface PriceLine {
   text: string;
 }
 
-function formatKrw(value: bigint): string {
+export function formatKrw(value: bigint): string {
   return KRW.format(value);
 }
 
@@ -218,7 +233,7 @@ export function placementText(block: SpaceFitBlock): string {
   const [across, deep, stacked] = block.grid;
   let text = `옆으로 ${across ?? 0}개, 앞뒤로 ${deep ?? 0}줄`;
   if ((stacked ?? 0) > 1) text += `, ${stacked}단으로 쌓기`;
-  if (block.orientation === 'upright90') text += ' · 옆으로 돌려 놓아요';
+  text += block.orientation === 'upright90' ? ' · 옆으로 돌려 놓아요' : ' · 그대로 놓아요';
   const size = block.unitMm.map((mm) => mm / 10).join(' × ');
   return `${text} · ${size}cm`;
 }

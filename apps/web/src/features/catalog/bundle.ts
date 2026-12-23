@@ -23,28 +23,32 @@ export interface BundleReviewer {
 }
 
 /** Spawns the bundle worker per review so a bad bundle cannot wedge later ones. */
-export function workerReviewer(): BundleReviewer {
+export function workerReviewer(signal?: AbortSignal): BundleReviewer {
   return {
-    review: (text) =>
-      new Promise<CatalogBundleReview>((resolve, reject) => {
-        const worker = new Worker(new URL('../../worker/bundleWorker.ts', import.meta.url), { type: 'module' });
-        const done = (fn: () => void) => {
-          worker.terminate();
-          fn();
-        };
+    async review(text) {
+      signal?.throwIfAborted();
+      const worker = new Worker(new URL('../../worker/bundleWorker.ts', import.meta.url), { type: 'module' });
+      let abort: () => void;
+      const reply = new Promise<string>((resolve, reject) => {
+        abort = () => reject(signal?.reason);
+        signal?.addEventListener('abort', abort);
         worker.onmessage = (event: MessageEvent<{ ok: boolean; json?: string; error?: string }>) => {
           const data = event.data;
-          if (data.ok && typeof data.json === 'string') {
-            try {
-              done(() => resolve(JSON.parse(data.json!) as CatalogBundleReview));
-            } catch {
-              done(() => reject(new Error('bundle_reply_invalid')));
-            }
-          } else done(() => reject(new Error(data.error ?? 'bundle_worker_failed')));
+          if (data.ok && typeof data.json === 'string') resolve(data.json);
+          else reject(new Error(data.error ?? 'bundle_worker_failed'));
         };
-        worker.onerror = () => done(() => reject(new Error('bundle_worker_failed')));
+        worker.onerror = worker.onmessageerror = () => reject(new Error('bundle_worker_failed'));
         worker.postMessage(text);
-      }),
+      });
+      try {
+        const json = await reply;
+        try { return JSON.parse(json) as CatalogBundleReview; }
+        catch { throw new Error('bundle_reply_invalid'); }
+      } finally {
+        signal?.removeEventListener('abort', abort!);
+        worker.terminate();
+      }
+    },
   };
 }
 

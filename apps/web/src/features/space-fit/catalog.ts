@@ -41,15 +41,17 @@ export async function localCatalog(text: string, reviewer: BundleReviewer): Prom
   if (!LOCAL_IMPORT_ALLOWED) throw new Error('local_import_disabled');
   return reviewedCatalog(text, await reviewBundleText(text, reviewer));
 }
-export async function loadCatalog(reviewer: BundleReviewer): Promise<LoadedCatalog> {
+export async function loadCatalog(reviewer: BundleReviewer, signal?: AbortSignal): Promise<LoadedCatalog> {
+  signal?.throwIfAborted();
   if (!R2_BASE) throw new Error('catalog_not_configured');
   let bundleText = '';
-  const transport = r2Transport(R2_BASE);
+  const transport = r2Transport(R2_BASE, fetch, signal);
   const read = await readRepository(R2_BASE, async (request) => {
     const reply = await transport(request);
     if (request.url.endsWith('/bundle.json') && reply.status === 200) bundleText = reply.text;
     return reply;
   }, reviewer);
+  signal?.throwIfAborted();
   if (read.status === 'reviewed' && !read.review.quarantined && read.review.snapshot) {
     const catalog = reviewedCatalog(bundleText, read);
     try { await cacheStore({ base: R2_BASE, text: bundleText }); } catch { catalog.cacheFailed = true; }
@@ -57,6 +59,7 @@ export async function loadCatalog(reviewer: BundleReviewer): Promise<LoadedCatal
   }
   // A previous R2 snapshot is only a cache, and is revalidated before use.
   const cached = await cacheStore().catch(() => null);
+  signal?.throwIfAborted();
   if (cached?.base === R2_BASE) return reviewedCatalog(cached.text, await reviewBundleText(cached.text, reviewer), true);
   throw new Error('catalog_unavailable');
 }

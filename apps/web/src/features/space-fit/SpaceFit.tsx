@@ -12,6 +12,7 @@ import {
   filterCandidates,
   combinationBatch,
   parseViewState,
+  resultSummary,
   serializeViewState,
   sortCandidates,
   type FacetOptions,
@@ -34,7 +35,7 @@ const DRAFT_KEY = 'zari.space-fit.v1';
 const LABELS = ['가로', '깊이', '높이'];
 const SORT_OPTIONS: { key: SortKey; label: string }[] = [
   { key: 'leftover', label: '빈틈없이 꽉 차는 순' },
-  { key: 'price', label: '가격 싼 순' },
+  { key: 'price', label: '총 구매액이 적은 순' },
   { key: 'count', label: '수납함 많이 들어가는 순' },
 ];
 function initialSpace(): [string, string, string] {
@@ -70,6 +71,7 @@ export function SpaceFit() {
   // Announces the filtered count after a 더 고르기 change (appends stay silent).
   const [filterStatus, setFilterStatus] = useState('');
   const worker = useRef<Worker | null>(null);
+  const controller = useRef<AbortController | null>(null);
   const revision = useRef(0);
   const summary = useRef<HTMLHeadingElement | null>(null);
   // Only the first page of a search moves focus; page appends must not steal it.
@@ -89,11 +91,19 @@ export function SpaceFit() {
     const path = current && current !== '#/' ? current : '#/space-fit';
     // replaceState keeps filter changes out of history and fires no hashchange.
     history.replaceState(null, '', serializeViewState(path, next));
-    const count = filterCandidates(allResults, next).length;
-    setFilterStatus(count === 0 ? (allResults.length === 0 ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty) : `수납함 배치 후보 ${count}개를 찾았어요`);
+    const filtered = filterCandidates(allResults, next);
+    setFilterStatus(filtered.length ? resultSummary(filtered) :
+      allResults.length === 0 ? SPACE_FIT_COPY.noFit : SPACE_FIT_COPY.filteredEmpty);
   };
-  const stop = () => { worker.current?.terminate(); worker.current = null; revision.current += 1; setBusy(false); setAutoStepping(false); };
-  useEffect(() => () => { worker.current?.terminate(); revision.current += 1; }, []);
+  const dispose = () => {
+    revision.current += 1;
+    controller.current?.abort();
+    controller.current = null;
+    worker.current?.terminate();
+    worker.current = null;
+  };
+  const stop = () => { dispose(); setBusy(false); setAutoStepping(false); };
+  useEffect(() => dispose, []);
   useEffect(() => {
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify(space)); setStorageError(false); }
     catch { setStorageError(true); }
@@ -128,7 +138,10 @@ export function SpaceFit() {
   const runSearch = async ({ moveFocus: focusSummary, clearanceMm = clearance, refresh = false }: {
     moveFocus: boolean; clearanceMm?: ClearanceMm; refresh?: boolean;
   }) => {
-    stop(); const current = revision.current;
+    stop();
+    const current = revision.current;
+    controller.current = new AbortController();
+    const { signal } = controller.current;
     const keepPage = !focusSummary && page !== null;
     setBusy(true); setError(''); setInvalidAxis(null); setLoadFailed(false); setStopped(false);
     // A clearance re-run keeps the old rows until its first page replaces them,
@@ -142,12 +155,12 @@ export function SpaceFit() {
       // Explicit searches and refreshes check the repository again. A clearance
       // change can reuse this page's data unless the last check failed.
       const reuse = keepPage && !refresh && !page.catalog.cached;
-      catalog = imported ?? (reuse ? page.catalog : await loadCatalog(workerReviewer()));
+      catalog = imported ?? (reuse ? page.catalog : await loadCatalog(workerReviewer(signal), signal));
     } catch {
       // The catalog itself is unavailable: this is a distinct empty state from
       // a search that ran and found nothing, so no role=alert is emitted.
       if (revision.current === current) {
-        setBusy(false);
+        stop();
         if (keepPage) setError('상품 자료를 새로 받지 못했어요. 연결을 확인한 뒤 다시 찾아 주세요.');
         else setLoadFailed(true);
       }
@@ -159,7 +172,7 @@ export function SpaceFit() {
       worker.current = next;
       let firstPage = true;
       let moreInBatch = combinationBatch();
-      next.onerror = () => { if (current === revision.current) { stop(); setError('계산하지 못했어요. 다시 찾아 주세요.'); } };
+      next.onerror = next.onmessageerror = () => { if (current === revision.current) { stop(); setError('계산하지 못했어요. 다시 찾아 주세요.'); } };
       next.onmessage = (message: MessageEvent<{ ok: boolean; json?: string; code?: string }>) => {
         if (revision.current !== current) return;
         if (!message.data.ok || !message.data.json) {
@@ -235,11 +248,15 @@ export function SpaceFit() {
     setStopped(true);
   };
   const importLocal = async (file: File) => {
-    stop(); const current = revision.current; setError(''); setStaleReason('catalog'); setStopped(false); setLoadFailed(false);
+    stop();
+    const current = revision.current;
+    controller.current = new AbortController();
+    const { signal } = controller.current;
+    setError(''); setStaleReason('catalog'); setStopped(false); setLoadFailed(false);
     try {
       const read = await readBundleFile(file);
       if (!('text' in read)) throw new Error('file_large');
-      const catalog = await localCatalog(read.text, workerReviewer());
+      const catalog = await localCatalog(read.text, workerReviewer(signal));
       if (current !== revision.current) return;
       setImported(catalog); setLocalLabel(file.name);
     } catch { if (current === revision.current) setError('상품 파일을 읽지 못했어요. 올바른 치수 번들 파일을 골라 주세요.'); }
@@ -278,9 +295,10 @@ export function SpaceFit() {
         </p>}
         <p className="space-visually-hidden" role="status" aria-live="polite" aria-atomic="true">{filterStatus}</p>
         <h2 id="space-summary" ref={summary} className="sf-summary" tabIndex={-1} aria-live="polite" aria-atomic="true">
-          {shown.length === 0 ? summaryText : <>수납함 배치 후보 <span aria-live="off">{shown.length}</span>개를 찾았어요</>}
+          {shown.length === 0 ? summaryText : <span aria-live="off">{resultSummary(shown)}</span>}
         </h2>
         <p className="sf-notice">{REFERENCE_NOTICE}</p>
+        {view.sort === 'price' && shown.length > 0 && <p className="sf-notice">각 목록에서 총 구매액을 알 수 없는 배치는 뒤에 보여 드려요.</p>}
         <div className="sf-catalog">
           <span>상품 자료 기준 <time dateTime={page.catalog.createdAt}>{catalogDate.format(new Date(page.catalog.createdAt))}</time></span>
           {!imported && <button type="button" className="space-more" disabled={busy} onClick={() => void runSearch({ moveFocus: false, refresh: true })}>상품 자료 새로고침</button>}
