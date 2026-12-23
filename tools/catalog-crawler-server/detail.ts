@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,9 +35,19 @@ export function ocrComplete(value: unknown): boolean {
     && typeof d.ocr === 'string' && d.ocr.trim().length > 0;
 }
 
+export const extractionVersion = 'evidence-v3';
+
+export function pageHash(name: string, text: string): string {
+  return createHash('sha256').update(JSON.stringify([name, text])).digest('hex');
+}
+
+export function staleDetail(detail: Record<string, unknown>, hash: string, hasRaw: boolean): boolean {
+  return (hasRaw || detail.sourceHash !== undefined) && detail.sourceHash !== hash;
+}
+
 export function pendingDetails(home: string, items: Store['items'], live: Record<string, unknown>[], skipIds: string[]) {
   const liveById = new Map(live.map((item) => [item.id, item]));
-  const todo: { pd: string; needOcr: boolean; lastAttempt: string }[] = [];
+  const todo: { pd: string; needOcr: boolean; sourceHash: string; lastAttempt: string }[] = [];
   const seen = new Set<string>();
   for (const { item } of Object.values(items)) {
     if (item.source !== 'daiso' || typeof item.productUrl !== 'string' || typeof item.name !== 'string') continue;
@@ -46,11 +57,19 @@ export function pendingDetails(home: string, items: Store['items'], live: Record
     const prev = liveById.get(item.id);
     const dims = prev?.dimensions as Record<string, unknown> | undefined;
     const pack = prev?.packQuantity as Record<string, unknown> | undefined;
-    const needOcr = !dims?.width && !dimsFromPageText(item.name, String(read('raw')?.text ?? ''));
+    const raw = read('raw')?.text;
+    const text = typeof raw === 'string' ? raw : '';
+    const sourceHash = pageHash(item.name, text);
     const detail = read('detail');
-    if (needOcr) {
-      if (ocrComplete(detail) || ocrComplete(read('imgocr'))) continue;
-    } else {
+    // Legacy detail without a fingerprint needs one refresh once a raw page is available.
+    const hasRaw = typeof raw === 'string';
+    const refresh = detail
+      ? staleDetail(detail, sourceHash, hasRaw) || (detail.sourceHash !== undefined && detail.extractionVersion !== extractionVersion)
+      : !!dims?.width && hasRaw;
+    const needOcr = (!dims?.width || refresh || !!detail?.sourceHash) && !dimsFromPageText(item.name, text);
+    if (!refresh && needOcr) {
+      if (ocrComplete(detail) || (!hasRaw && !detail?.sourceHash && ocrComplete(read('imgocr')))) continue;
+    } else if (!refresh) {
       if (pack?.basis === 'confirmed' && !isLegacyPurchasePack(pack)) continue;
       if (detail?.status === 200 && Array.isArray(detail.snips)) continue;
       const cached = read('packocr');
@@ -58,7 +77,7 @@ export function pendingDetails(home: string, items: Store['items'], live: Record
       if (packFromText(item.name, snips, typeof cached?.vsip === 'string' ? cached.vsip : '')) continue;
     }
     seen.add(pd);
-    todo.push({ pd, needOcr, lastAttempt: detail ? String(detail.at ?? 'unknown') : '' });
+    todo.push({ pd, needOcr, sourceHash, lastAttempt: detail ? String(detail.at ?? 'unknown') : '' });
   }
   // Never let the first failed products consume every run's entire detail cap.
   return todo.sort((a, b) => a.lastAttempt.localeCompare(b.lastAttempt));

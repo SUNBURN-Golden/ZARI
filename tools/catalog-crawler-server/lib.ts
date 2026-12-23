@@ -149,8 +149,18 @@ const hasDims = (d: unknown): d is Dims => !!d && typeof d === 'object' && ['wid
  * published dimensions win (they may carry manual visual corrections); for pack
  * quantity a confirmed published value wins, else fresh evidence, else the previous value.
  */
-export function mergeItem(crawled: Record<string, unknown>, prev: PrevItem | undefined, fresh: { dims: Dims | null; pack: Pack | null; categoryHint: string }): Record<string, unknown> | null {
-  const d = hasDims(prev?.dimensions) ? prev!.dimensions : fresh.dims;
+export function mergeItem(crawled: Record<string, unknown>, prev: PrevItem | undefined, fresh: { dims: Dims | null; pack: Pack | null; categoryHint: string }, onConflict?: (published: Dims, candidate: Dims) => void): Record<string, unknown> | null {
+  const published = prev?.dimensions;
+  const d = hasDims(published) ? published : fresh.dims;
+  if (hasDims(published) && fresh.dims) {
+    const candidate = fresh.dims;
+    // Compare in hundredths of a millimetre (the parser accepts two decimals).
+    const size = (v: Dims, axis: 'width' | 'depth' | 'height') =>
+      Math.round(Number(v[axis]) * 100) * (v.unit === 'cm' ? 10 : 1);
+    if ((['width', 'depth', 'height'] as const).some((axis) => size(published, axis) !== size(candidate, axis))) {
+      onConflict?.(published, candidate);
+    }
+  }
   if (!hasDims(d)) return null;
   const out: Record<string, unknown> = { ...crawled, dimensions: d, status: 'unconfirmed', categoryHint: prev?.categoryHint ?? fresh.categoryHint };
   // A previously published confirmed pack value stays (it may carry a manual check);

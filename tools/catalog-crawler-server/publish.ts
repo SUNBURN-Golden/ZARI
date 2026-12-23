@@ -1,13 +1,13 @@
 // Non-browser phase: turn the crawl state into a bundle, validate it with the
 // repo's Rust bundle tool, run publish gates, upload to R2 and repoint
 // latest.json. Writes <ZARI_HOME>/status.json on every run.
-//   node publish.ts [--dry-run]
+//   ZARI_RUN_ID=<same ID as crawl.ts> node publish.ts [--dry-run]
 // Secrets: DEEPSEEK_API_KEY and R2 keys are read from root-only files by
 // run-pipeline.sh / here; nothing secret is printed or logged.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readJson } from '../catalog-crawler-bot/fsx.ts';
+import { readJson, writeJsonAtomic } from '../catalog-crawler-bot/fsx.ts';
 import { statePaths } from '../catalog-crawler-bot/paths.ts';
 import { stopRequested, type Store } from '../catalog-crawler-bot/state.ts';
 import { LATEST_REL } from '../catalog-crawler-bot/bundle.ts';
@@ -16,7 +16,7 @@ import { buildBundle, reviewBundle } from '../catalog-crawler-bot/rust.ts';
 import { categoryHintOf } from '../catalog-extension/lib/extract.js';
 import { home, loadLive, loadPipelineConfig, readPublicFile } from './config.ts';
 import { isCrawlResult, normalCrawlEnd } from './control.ts';
-import { ocrComplete } from './detail.ts';
+import { extractionVersion, ocrComplete, pageHash, staleDetail } from './detail.ts';
 import { acceptLlmDims, canonicalItems, dimsFromOcrText, dimsFromPageText, isLegacyPurchasePack, mergeItem, packFromText, publishGate, type Dims, type PrevItem } from './lib.ts';
 
 function readSetup(HOME: string, bucket: string) {
@@ -33,7 +33,7 @@ function readSetup(HOME: string, bucket: string) {
 const kst = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().replace('T', ' ').slice(0, 16) + ' KST';
 
 type Result = 'published' | 'no_change' | 'built_dry_run' | 'error' | 'not_published' | 'verification_pending';
-type Evidence = { vsip?: unknown; ocr?: unknown; snips?: unknown };
+type Evidence = { sourceHash?: string; vsip?: unknown; ocr?: unknown; snips?: unknown };
 
 function snippets(source: Evidence): string[] {
   return Array.isArray(source.snips) ? source.snips.filter((s): s is string => typeof s === 'string') : [];
@@ -45,14 +45,16 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
   const HOME = home();
   const paths = statePaths(join(HOME, 'state'));
   const pending = join(HOME, 'publish-pending.json');
+  const runId = process.env.ZARI_RUN_ID || randomUUID();
   const status: Record<string, unknown> = {
-    lastRunKst: kst(), counts: {}, deepseekCalls: 0, publishedBundleId: null, liveBundleId: null,
+    runId, stage: 'publish', lastRunKst: kst(), counts: {}, deepseekCalls: 0, publishedBundleId: null, liveBundleId: null,
   };
   const finish = (result: Result, reasons: string[] = []) => {
-    Object.assign(status, { result, reasons, finishedKst: kst() });
-    writeFileSync(join(HOME, 'status.json'), `${JSON.stringify(status, null, 1)}\n`);
+    const exitCode = result === 'published' || result === 'no_change' || result === 'built_dry_run' ? 0 : 1;
+    Object.assign(status, { result, reasons, exitCode, finishedKst: kst() });
+    writeJsonAtomic(join(HOME, 'status.json'), status);
     console.log(`${new Date().toISOString()} publish-phase ${JSON.stringify({ result, reasons, counts: status.counts, deepseekCalls: status.deepseekCalls, bundle: status.publishedBundleId })}`);
-    return result === 'published' || result === 'no_change' || result === 'built_dry_run' ? 0 : 1;
+    return exitCode;
   };
   const shouldStop = () => stopRequested(paths);
   const stopped = () => finish('not_published', ['stop_file']);
@@ -62,6 +64,7 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
     const crawl = readJson<unknown>(join(HOME, 'crawl-result.json'), null);
     if (!crawl) return finish('error', ['no_crawl_result']);
     if (!isCrawlResult(crawl)) return finish('error', ['invalid_crawl_result']);
+    if (crawl.runId !== runId) return finish('error', ['crawl_run_mismatch']);
     status.crawl = crawl;
     if (crawl.reason === 'stop_file' || crawl.detail?.stop === 'stop_file') return stopped();
     if (!normalCrawlEnd(crawl.reason)) {
@@ -78,6 +81,8 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
     const store = readJson<Pick<Store, 'items'>>(paths.items, { items: {} }).items;
     const cachePath = join(HOME, 'dims-cache.json');
     const cache = readJson<Record<string, { hash: string; dims: Dims | null; how: string }>>(cachePath, {});
+    const reviewPath = join(HOME, 'dimension-review.json');
+    const conflicts = readJson<Record<string, unknown>>(reviewPath, {});
     const items: Record<string, unknown>[] = [];
     const seen = new Set<string>();
     let daiso = 0, calls = 0;
@@ -92,16 +97,20 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
       const name = String(item.name ?? '');
       const raw = readJson<{ text?: unknown }>(join(HOME, 'raw', `${pd}.json`), {});
       const evidence = (dir: string) => readJson<Evidence>(join(HOME, dir, `${pd}.json`), {});
-      const det = evidence('detail');
-      const img = evidence('imgocr');
+      const text = typeof raw.text === 'string' ? raw.text : '';
+      const sourceHash = pageHash(name, text);
+      const detail = evidence('detail');
+      const stale = staleDetail(detail, sourceHash, typeof raw.text === 'string');
+      const det: Evidence = stale ? {} : detail;
+      const img: Evidence = stale || detail.sourceHash ? {} : evidence('imgocr');
       const pk = evidence('packocr');
       let dims: Dims | null = null;
       if (!cfg.skipIds.includes(pd)) {
-        dims = dimsFromPageText(name, typeof raw.text === 'string' ? raw.text : '')?.dims ?? null;
+        dims = dimsFromPageText(name, text)?.dims ?? null;
         const ocrText = lines(det.vsip, ocrComplete(det) && det.ocr, img.vsip, ocrComplete(img) && img.ocr);
-        if (!dims && ocrText && !liveById.has(id)) {
+        if (!dims && ocrText) {
           // Old entries guessed units and did not bind the result to the product option.
-          const hash = createHash('sha256').update(JSON.stringify(['evidence-v2', name, ocrText])).digest('hex');
+          const hash = createHash('sha256').update(JSON.stringify([extractionVersion, sourceHash, ocrText])).digest('hex');
           const cached = cache[pd];
           if (cached?.hash === hash) dims = cached.dims;
           else {
@@ -119,7 +128,10 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
         }
       }
       const pack = packFromText(name, [...snippets(det), ...snippets(pk)], lines(det.vsip, pk.vsip));
-      const merged = mergeItem(item, liveById.get(id), { dims, pack, categoryHint: categoryHintOf(String(item.category ?? ''), name) });
+      const merged = mergeItem(item, liveById.get(id), { dims, pack, categoryHint: categoryHintOf(String(item.category ?? ''), name) },
+        (published, candidate) => {
+          conflicts[pd] = { id, runId, sourceHash, extractionVersion, published, candidate };
+        });
       if (merged) items.push(merged);
     }
     if (shouldStop()) return stopped();
@@ -131,7 +143,10 @@ export async function runPublish(dryRun: boolean, setupR2 = readSetup): Promise<
       if (carry.source === 'daiso' && isLegacyPurchasePack(carry.packQuantity)) delete carry.packQuantity;
       items.push(carry);
     }
-    writeFileSync(cachePath, JSON.stringify(cache, null, 1));
+    writeJsonAtomic(cachePath, cache);
+    writeJsonAtomic(reviewPath, conflicts);
+    status.dimensionReview = Object.keys(conflicts);
+    status.extractionVersion = extractionVersion;
     const withPackQuantity = items.filter((i) => i.packQuantity).length;
     const counts = { daisoCrawled: daiso, daisoWithDims: withDims, bundleItems: items.length, withPackQuantity, liveItems: live.items.length };
     status.counts = counts;

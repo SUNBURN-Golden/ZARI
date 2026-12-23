@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,9 +9,10 @@ import { writeJsonAtomic } from '../../catalog-crawler-bot/fsx.ts';
 import * as r2 from '../../catalog-crawler-bot/publish-r2.ts';
 import * as rust from '../../catalog-crawler-bot/rust.ts';
 import * as config from '../config.ts';
+import { extractionVersion, pageHash } from '../detail.ts';
 import { runPublish } from '../publish.ts';
 
-const crawl = { reason: 'queue_empty', pages: 2, errors: 0, blocked: [], detail: { stop: 'done' } };
+const crawl = { runId: 'test-run', stage: 'crawl', exitCode: 0, reason: 'queue_empty', pages: 2, errors: 0, blocked: [], detail: { stop: 'done' } };
 const live = { bundleId: 'old', sha256: 'old-hash', items: [{ id: 'existing' }] };
 const next = { bundleId: 'new', sha256: 'new-hash', items: [{ id: 'existing' }, { id: 'new' }] };
 const product = (pd: string, name: string) => ({
@@ -31,6 +32,7 @@ const pending = () => existsSync(path('publish-pending.json'));
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'zari-publish-'));
   vi.stubEnv('ZARI_HOME', home);
+  vi.stubEnv('ZARI_RUN_ID', crawl.runId);
   vi.stubEnv('DEEPSEEK_API_KEY', undefined);
   vi.stubGlobal('fetch', vi.fn<typeof fetch>());
   vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -59,6 +61,52 @@ afterEach(() => {
 });
 
 describe('publication controls', () => {
+  it('rejects a stale run before reading the public baseline', async () => {
+    save('status.json', { result: 'published' });
+    linkSync(path('status.json'), path('previous.json'));
+    vi.stubEnv('ZARI_RUN_ID', 'current');
+    expect(await runPublish(true)).toBe(1);
+    expect(JSON.parse(readFileSync(path('previous.json'), 'utf8'))).toEqual({ result: 'published' });
+    expect(status()).toMatchObject({ runId: 'current', stage: 'publish', exitCode: 1, reasons: ['crawl_run_mismatch'] });
+    expect(config.loadLive).not.toHaveBeenCalled();
+  });
+
+  it('records fresh OCR conflicts separately and keeps manual dimensions through later ambiguous reads', async () => {
+    const published = { width: '10', depth: '20', height: '30', unit: 'cm', rawText: 'manual' };
+    vi.mocked(config.loadLive).mockResolvedValue({ ...live, items: [{ id: '1', dimensions: published }] });
+    save('state/items.json', { items: { '1': product('1', '함') } });
+    save('raw/1.json', { text: 'new' });
+    const sourceHash = pageHash('함', 'new');
+    const detail = { sourceHash, extractionVersion, ocrDone: true, ocrStatus: 'complete', imgCount: 1, imagesRead: 1, ocr: '외경 100x200x300mm' };
+    save('detail/1.json', detail);
+    expect(await runPublish(true)).toBe(0);
+    expect(status().dimensionReview).toEqual([]);
+    save('detail/1.json', { ...detail, ocr: '외경 110x200x300mm' });
+    expect(await runPublish(true)).toBe(0);
+    expect(status().dimensionReview).toEqual(['1']);
+    expect(vi.mocked(rust.buildBundle).mock.calls[1]?.[0][0]).toMatchObject({ dimensions: published });
+    const review = () => JSON.parse(readFileSync(path('dimension-review.json'), 'utf8'));
+    expect(review()).toMatchObject({ '1': { published, sourceHash, extractionVersion, candidate: { width: '110' } } });
+    const conflict = review();
+    save('detail/1.json', { ...detail, ocr: '외경 10x20x30' });
+    expect(await runPublish(true)).toBe(0);
+    expect(review()).toEqual(conflict);
+  });
+
+  it('withholds stale detail and compares updated page dimensions with the live item', async () => {
+    vi.mocked(config.loadLive).mockResolvedValue({ ...live, items: [
+      { id: '1', dimensions: { width: '10', depth: '20', height: '30', unit: 'cm' } },
+    ] });
+    save('state/items.json', { items: { '1': product('1', '함') } });
+    save('detail/1.json', { sourceHash: 'old', vsip: '외경 12x20x30cm' });
+    save('raw/1.json', { text: 'new' });
+    expect(await runPublish(true)).toBe(0);
+    expect(status().dimensionReview).toEqual([]);
+    save('raw/1.json', { text: '함 11x20x30cm' });
+    expect(await runPublish(true)).toBe(0);
+    expect(status().dimensionReview).toEqual(['1']);
+  });
+
   it.each(['stop_file', 'chrome_closed', 'extension_missing', 'error:failed', 'unexpected'])('rejects scheduler exit %s before any public reads', async (reason) => {
     save('crawl-result.json', { ...crawl, reason });
     expect(await runPublish(false, setup)).toBe(1);
@@ -210,6 +258,33 @@ describe('pointer update and public verification', () => {
 });
 
 describe('pipeline wrapper', () => {
+  it.each(['timeout', 'stale', 'success'])('replaces previous success and checks the current publisher report on %s', (scenario) => {
+    mkdirSync(path('node/bin'), { recursive: true });
+    save('status.json', { result: 'published', runId: 'old', publishedBundleId: 'old' });
+    writeFileSync(path('node/bin/timeout'), `#!/bin/bash
+case "$*" in
+  *crawl.ts*) cp "$ZARI_HOME/status.json" "$ZARI_HOME/start.json"; exit 0 ;;
+esac
+cp "$ZARI_HOME/status.json" "$ZARI_HOME/middle.json"
+if [ "$SCENARIO" = timeout ]; then exit 124; fi
+if [ "$SCENARIO" = stale ]; then ZARI_RUN_ID=old; fi
+echo '{"stage":"publish","runId":"'"$ZARI_RUN_ID"'","exitCode":0,"result":"no_change","counts":{"items":1}}' > "$ZARI_HOME/status.json"
+`, { mode: 0o700 });
+    const run = spawnSync('bash', [join(import.meta.dirname, '../run-pipeline.sh')], {
+      env: { PATH: '/usr/bin:/bin', ZARI_HOME: home, SCENARIO: scenario },
+    });
+    const runId = status().runId;
+    expect(runId).not.toBe('old');
+    for (const [file, stage] of [['start', 'crawl'], ['middle', 'publish']]) {
+      expect(JSON.parse(readFileSync(path(file + '.json'), 'utf8'))).toMatchObject({ stage, runId, result: 'running', exitCode: null });
+    }
+    expect(run.status).toBe(scenario === 'timeout' ? 124 : scenario === 'success' ? 0 : 1);
+    expect(status()).toMatchObject({ stage: 'publish', exitCode: run.status,
+      result: scenario === 'success' ? 'no_change' : 'error', durationSec: expect.any(Number) });
+    expect(status().publishedBundleId).toBeUndefined();
+    if (scenario === 'success') expect(status().counts).toEqual({ items: 1 });
+  });
+
   it.each(['crash', 'stop_file', 'verification_pending', 'publish_timeout'])('reports the pipeline interruption for %s', (scenario) => {
     // Replace timeout with a local stub before the wrapper can invoke any browser or uploader.
     mkdirSync(path('node/bin'), { recursive: true });
