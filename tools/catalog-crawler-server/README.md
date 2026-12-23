@@ -9,23 +9,33 @@ One cron entry runs `run-pipeline.sh`, which does:
    the repo crawl scheduler (allowlisted hosts only, robots.txt, Crawl-delay ≥ 30 s,
    `dailyPerHost`, block detection → host paused) over the categories in
    `$ZARI_HOME/pipeline.json`; then detail pages for Daiso items still missing size or
-   pack evidence. Detail images are downloaded to `/tmp/zari-img`, OCR'd with tesseract
-   (kor+eng) and deleted immediately; only text is kept (`detail/<pdNo>.json`).
+   pack evidence. Each run creates a private temporary directory (0700) for images
+   and Tesseract tiles. Only text and processing metadata are kept in `detail/<pdNo>.json`.
+   Incomplete OCR stays eligible for a later run and is listed in `crawl-result.json`
+   under `detail.reprocess`. A STOP during collection also prevents publication.
    Default UA, no proxy, no login, no captcha handling: any block stops the run.
 3. **Publish phase** (`publish.ts`): sizes from name/option text, then OCR text
-   (regex; DeepSeek Flash on text only when ambiguous, capped by `deepseekMaxCalls`,
-   results cached in `dims-cache.json`); pack quantity from name/detail text; previously
-   published sizes and confirmed pack values are kept. The bundle is built and
+   with explicit units. Conflicting sizes are withheld. DeepSeek Flash can confirm a
+   single labelled measurement within `deepseekMaxCalls` and results are cached in
+   `dims-cache.json`. Previously published sizes and confirmed pack values are kept
+   except for the old automatic purchase-control inference. The bundle is built and
    reviewed by the repo's Rust `catalog_bundle_tool` and gated: no publish on a block,
    an error spike, validator codes, rejected items, or an item drop > `maxDropRatio`
    (20%). If nothing changed nothing is uploaded. Otherwise bundle + manifest are
    uploaded, the public bundle is verified byte-for-byte, then `latest.json` is
-   repointed. Old bundles are never deleted.
+   repointed. The public baseline must pass Rust review before building and remain
+   unchanged before the pointer update. Old bundles are never deleted.
 4. **Status** — `$ZARI_HOME/status.json` (last run KST, result, reasons, counts,
    DeepSeek calls, peak memory, duration, published bundle id). Logs:
    `$ZARI_HOME/logs/run-YYYYMMDD-HHMM.log`, kept 14 days.
 
 Timeout: 75 min browser phase, 90 min total.
+
+Only a verified public bundle ID and checksum yield `published`. An uncertain
+pointer update leaves `$ZARI_HOME/publish-pending.json` and reports
+`verification_pending` with a nonzero exit. This blocks subsequent runs. An operator
+must reconcile the public pointer and bundle against the recorded previous and
+intended versions before clearing the file. A successful `--dry-run` exits zero.
 
 ## Layout on the server (`ZARI_HOME=/opt/zari-crawler`)
 
