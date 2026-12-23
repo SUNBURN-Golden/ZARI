@@ -13,6 +13,7 @@ import {
   mergeCandidates,
   placementText,
   priceLine,
+  productGroups,
   remainingParts,
   remainingText,
   rowTitle,
@@ -113,6 +114,16 @@ describe('space-fit counts and titles', () => {
     expect(rowTitle(candidate)).toBe('합성 수납함 (소형) 2개 + 합성 수납함 (대형) 1개');
   });
 
+  it('combines repeated variants without losing either grid or mutating the blocks', () => {
+    const a = makeBlock({ name: '바구니', quantity: '2', grid: [2, 1, 1] });
+    const b = makeBlock({ name: '상자', variantId: 'other', quantity: '1' });
+    const rotated = makeBlock({ name: '바구니', quantity: '3', grid: [1, 3, 1], orientation: 'upright90' });
+    const candidate = makeCandidate({ blocks: [a, b, rotated] });
+    expect(rowTitle(candidate)).toBe('바구니 5개 + 상자 1개');
+    expect(productGroups(candidate)[0]?.blocks).toEqual([a, rotated]);
+    expect(a.quantity).toBe('2');
+  });
+
   it('drops the quantity from a single product title because the count line says it', () => {
     const candidate = makeCandidate({ blocks: [makeBlock({ name: '접이식 패브릭 수납함 26 L 기본', quantity: '3' })] });
     expect(rowTitle(candidate)).toBe('접이식 패브릭 수납함 26 L');
@@ -132,9 +143,9 @@ describe('space-fit price line', () => {
 
   it('shows the listing price, never a per-unit price, when pack quantity is unknown', () => {
     const line = priceLine(makeBlock({ quantity: '4', price: knownPrice({ packQuantity: null, unitPriceKrw: null, packPriceKrw: '19900' }) }));
-    expect(line).toEqual({ kind: 'listing', text: '19,900원' });
+    expect(line).toEqual({ kind: 'listing', text: '판매처 표시 가격 19,900원' });
     expect(line.text).not.toMatch(/한 개|다 해서/);
-    expect(SPACE_FIT_COPY.listingPrice('1,000')).toBe('1,000원');
+    expect(SPACE_FIT_COPY.listingPrice('1,000')).toBe('판매처 표시 가격 1,000원');
   });
 
   it('keeps the fallback for unknown prices and rejects invalid pack counts', () => {
@@ -189,7 +200,7 @@ describe('space-fit display helpers', () => {
     expect(remainingParts(makeCandidate({ remainingMm: [100, 0, 25] }))).toEqual(['가로로 10cm 남아요', '깊이로 0cm 남아요', '높이로 2.5cm 남아요']);
     expect(remainingText(makeCandidate({ remainingMm: [100, 0, 25] }))).toBe('가로로 10cm 남아요 · 깊이로 0cm 남아요 · 높이로 2.5cm 남아요');
     expect(placementText(makeBlock({ grid: [2, 3, 1], orientation: 'upright90' }))).toBe('옆으로 2개, 앞뒤로 3줄 · 옆으로 돌려 놓아요 · 20 × 15 × 10cm');
-    expect(placementText(makeBlock({ grid: [1, 1, 2] }))).toBe('옆으로 1개, 앞뒤로 1줄, 2단으로 쌓기 · 20 × 15 × 10cm');
+    expect(placementText(makeBlock({ grid: [1, 1, 2] }))).toBe('옆으로 1개, 앞뒤로 1줄, 2단으로 쌓기 · 그대로 놓아요 · 20 × 15 × 10cm');
   });
 });
 

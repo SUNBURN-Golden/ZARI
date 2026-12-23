@@ -9,6 +9,7 @@ import {
   isMixed,
   combinationBatch,
   parseViewState,
+  resultSummary,
   serializeViewState,
   sortCandidates,
 } from '../../src/features/space-fit/view';
@@ -143,6 +144,27 @@ describe('space-fit ordering', () => {
         price: knownPrice({ packQuantity: '1', packPriceKrw: priceKrw, unitPriceKrw: priceKrw }),
       })],
     });
+
+  it('counts variants across all placements and only distinct-variant combos', () => {
+    const a = makeBlock();
+    const rotated = makeBlock({ orientation: 'upright90' });
+    const b = makeBlock({ variantId: 'other', source: 'daiso' });
+    const all = [[a], [rotated], [a, rotated], [a, b]].map((blocks) => makeCandidate({ blocks }));
+    expect(resultSummary(all)).toBe('상품 2종 · 한 종류로 놓는 방법 3개 · 조합 1개');
+    expect(resultSummary(filterCandidates(all, { sellers: ['daiso'], sort: 'price' })))
+      .toBe('상품 2종 · 한 종류로 놓는 방법 0개 · 조합 1개');
+  });
+
+  it('pools packs before sorting and keeps listing-only prices out of total comparisons', () => {
+    const a = makeBlock({ price: knownPrice() });
+    const split = makeCandidate({ blocks: [a, { ...a, orientation: 'upright90' }] });
+    const listing = makeCandidate({ blocks: [makeBlock({ price: knownPrice({ packQuantity: null, packPriceKrw: '1', unitPriceKrw: null }) })] });
+    const other = priced('other', '15000');
+    expect(candidateTotalPrice(split)).toBe(10000n);
+    expect(candidateTotalPrice(listing)).toBeNull();
+    expect(candidateTotalPrice(makeCandidate({ blocks: [a, makeBlock()] }))).toBeNull();
+    expect(sortCandidates([listing, other, split], 'price')).toEqual([split, other, listing]);
+  });
 
   it('keeps the default leftover order', () => {
     const big = makeCandidate({ id: 'big', occupiedVolumeMm3: '2000' });

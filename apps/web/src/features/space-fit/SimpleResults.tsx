@@ -1,15 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Offer, SpaceFitBlock, SpaceFitCandidate } from '../../contracts/generated/dto';
-import { dimensionLabel, displayName, priceLine, quantityLine, rowTitle, sellerLabel, sellerSite, sellerUrl } from './results';
+import { dimensionLabel, displayName, formatKrw, placementText, priceLine, productGroups, quantityLine, rowTitle, sellerLabel, sellerSite, sellerUrl } from './results';
+import { candidateTotalPrice, isMixed } from './view';
 import { sketchFor } from './sketches';
 
 /** First page sizes; later pages use the same step (existing 더 보기 pattern). */
 export const FIRST_SINGLES = 6;
 export const FIRST_COMBOS = 3;
-
-function sizeText(block: SpaceFitBlock): string {
-  return `${block.unitMm.map((mm) => mm / 10).join(' × ')}cm`;
-}
 
 function Picture({ block }: { block: SpaceFitBlock }) {
   const src = sketchFor(block.variantId);
@@ -21,8 +18,9 @@ function Picture({ block }: { block: SpaceFitBlock }) {
 }
 
 function Card({ candidate, offers }: { candidate: SpaceFitCandidate; offers: Offer[] }) {
-  const blocks = candidate.blocks;
-  const distinct = blocks.filter((block, index) => blocks.findIndex((other) => other.variantId === block.variantId) === index);
+  const groups = productGroups(candidate);
+  const distinct = groups.map(({ product }) => product);
+  const total = candidateTotalPrice(candidate);
   const prices = distinct.map(priceLine);
   const allUnknown = prices.every((line) => line.kind === 'unknown');
   return <li className="sf-card" data-card-id={candidate.id} tabIndex={-1}>
@@ -30,11 +28,16 @@ function Card({ candidate, offers }: { candidate: SpaceFitCandidate; offers: Off
     <div className="sf-body">
       <h3 className="sf-name">{rowTitle(candidate)}</h3>
       <p className="sf-count">{quantityLine(candidate)}</p>
-      {distinct.map((block, index) => <div className="sf-item" key={block.variantId}>
-        {distinct.length > 1 && <p className="sf-item-name">{displayName(block.name)}</p>}
-        <p className="sf-size">{dimensionLabel(block)} · {sizeText(block)}</p>
+      {groups.map(({ product: block, blocks }, index) => <div className="sf-item" key={block.variantId}>
+        {distinct.length > 1 && <p className="sf-item-name">{displayName(block.name)} {block.quantity}개</p>}
+        {blocks.map((part, i) => <p className="sf-size" key={i}>
+          {dimensionLabel(part)} · {placementText(part)}
+        </p>)}
         {(!allUnknown || index === 0) && <p className="sf-price">{prices[index]!.text}</p>}
       </div>)}
+      {total === null
+        ? <p className="sf-size">총 구매액을 비교할 수 없어요</p>
+        : distinct.length > 1 && <p className="sf-price">총 구매액 {formatKrw(total)}원</p>}
       <div className="sf-links">{distinct.map((block) => {
         const url = sellerUrl(block, offers);
         if (!url) return null;
@@ -62,8 +65,8 @@ export function SimpleResults({ candidates, offers }: { candidates: SpaceFitCand
   const [singleLimit, setSingleLimit] = useState(FIRST_SINGLES);
   const [comboLimit, setComboLimit] = useState(FIRST_COMBOS);
   const pendingFocus = useRef<string | null>(null);
-  const singles = candidates.filter((candidate) => candidate.blocks.length === 1);
-  const combos = candidates.filter((candidate) => candidate.blocks.length > 1);
+  const singles = candidates.filter((candidate) => !isMixed(candidate));
+  const combos = candidates.filter(isMixed);
 
   useEffect(() => {
     const id = pendingFocus.current;
