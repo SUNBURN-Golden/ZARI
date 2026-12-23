@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeJsonAtomic } from '../../catalog-crawler-bot/fsx.ts';
 import { statePaths } from '../../catalog-crawler-bot/paths.ts';
 import { stopRequested } from '../../catalog-crawler-bot/state.ts';
-import { ocrComplete, pendingDetails, readImages, withImageDir } from '../detail.ts';
+import { extractionVersion, pageHash, ocrComplete, pendingDetails, readImages, withImageDir } from '../detail.ts';
 
 const execute = vi.hoisted(() => vi.fn<(program: string, args: string[]) => string>());
 vi.mock('node:child_process', () => ({ execFileSync: execute }));
@@ -108,6 +108,21 @@ describe('detail OCR', () => {
     save('4', { at: '2026-02-03', ...await run(['one'], false) });
     writeJsonAtomic(join(dir, 'imgocr', '2.json'), {});
     expect(pendingDetails(dir, items, [], ['6']).map((entry) => entry.pd)).toEqual(['5', '3', '2', '4']);
+  });
+
+  it('refreshes a published product after a source or rule change even with complete OCR and pack evidence', async () => {
+    const item = { id: '1', source: 'daiso', name: '정리함', productUrl: 'https://www.daisomall.co.kr/pd/pdr/SCR_PDR_0001?pdNo=1' };
+    const live = [{ ...item, dimensions: { width: '10' }, packQuantity: { basis: 'confirmed' } }];
+    const pending = () => pendingDetails(dir, { '1': { item, seenAt: '' } }, live, []);
+    const detail = { ...await run(['one']), sourceHash: pageHash(item.name, 'old'), extractionVersion };
+    writeJsonAtomic(join(dir, 'raw/1.json'), { text: 'old' });
+    writeJsonAtomic(join(dir, 'detail/1.json'), detail);
+    expect(pending()).toEqual([]);
+    writeJsonAtomic(join(dir, 'detail/1.json'), { ...detail, extractionVersion: 'old' });
+    expect(pending()).toMatchObject([{ pd: '1', needOcr: true }]);
+    writeJsonAtomic(join(dir, 'detail/1.json'), detail);
+    writeJsonAtomic(join(dir, 'raw/1.json'), { text: 'new' });
+    expect(pending()).toMatchObject([{ pd: '1', needOcr: true, sourceHash: pageHash(item.name, 'new') }]);
   });
 
   it('keeps genuine pack evidence but excludes the legacy purchase-unit inference', () => {

@@ -16,20 +16,58 @@ LOG="$LOGDIR/run-$(TZ=Asia/Seoul date +%Y%m%d-%H%M).log"
 exec >>"$LOG" 2>&1
 umask 077
 note() { echo "$(date -u +%FT%TZ) $*"; }
-status() { # result reason
-  printf '{"lastRunKst":"%s","result":"%s","reasons":["%s"]}\n' "$(TZ=Asia/Seoul date '+%F %H:%M') KST" "$1" "$2" > "$ZARI_HOME/status.json"
+status() { # stage result [exit code] [reason]
+  python3 - "$ZARI_HOME" "$START" "$@" <<'PY' || exit 1
+import datetime, json, os, sys, tempfile, time
+
+home, start, stage, result, *args = sys.argv[1:]
+path = os.path.join(home, 'status.json')
+code = int(args[0]) if args else None
+run = os.environ['ZARI_RUN_ID']
+kst = datetime.timezone(datetime.timedelta(hours=9))
+state = dict(runId=run, stage=stage, exitCode=code, result=result, reasons=args[1:],
+             lastRunKst=datetime.datetime.fromtimestamp(int(start), kst).strftime('%F %H:%M KST'))
+failed = False
+if result == 'finish':
+    # Preserve publisher details only for a matching, completed process.
+    try:
+        with open(path) as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        report = None
+    pending = os.path.exists(os.path.join(home, 'publish-pending.json'))
+    allowed = ('published', 'no_change', 'built_dry_run') if code == 0 else ('error', 'not_published', 'verification_pending')
+    if (isinstance(report, dict) and report.get('runId') == run and report.get('stage') == stage
+            and report.get('exitCode') == code and report.get('result') in allowed
+            and (not pending or report['result'] == 'verification_pending')):
+        state = report
+    else:
+        failed = code == 0
+        state.update(exitCode=code or 1, result='verification_pending' if pending else 'error',
+                     reasons=['invalid_publish_status' if failed else f'publish_exit_{code}'])
+state['durationSec'] = int(time.time()) - int(start)
+with tempfile.NamedTemporaryFile(mode='w', dir=home, delete=False) as f:
+    json.dump(state, f, ensure_ascii=False, indent=1)
+os.replace(f.name, path)
+if failed:
+    sys.exit(1)
+PY
 }
 exec 8>"$ZARI_HOME/pipeline.lock"
 if ! flock -n 8; then note "skip: previous ZARI run still active"; exit 0; fi
 
 export PATH="$ZARI_HOME/node/bin:$PATH" ZARI_HOME ZARI_BUNDLE_TOOL="$ZARI_HOME/bin/catalog_bundle_tool" HOME=/root
+START=$(date +%s)
+ZARI_RUN_ID=$(python3 -c 'import uuid; print(uuid.uuid4())') || exit 1
+export ZARI_RUN_ID
+status preflight running
 if [ -e "$ZARI_HOME/publish-pending.json" ]; then
-  note "previous publication needs verification"; status verification_pending previous_publication_unverified; exit 1
+  note "previous publication needs verification"; status preflight verification_pending 1 previous_publication_unverified; exit 1
 fi
 if [ -f "$ZARI_HOME/secrets/deepseek.env" ]; then set -a; . "$ZARI_HOME/secrets/deepseek.env"; set +a; fi
-if [ -f "$ZARI_HOME/state/STOP" ]; then note "skip: STOP file present"; status skipped stop_file; exit 0; fi
-START=$(date +%s)
+if [ -f "$ZARI_HOME/state/STOP" ]; then note "skip: STOP file present"; status preflight skipped 0 stop_file; exit 0; fi
 note "start pipeline $(cat "$ZARI_HOME/app/REVISION" 2>/dev/null)"
+status crawl running
 rm -f "$ZARI_HOME/crawl-result.json"
 
 MEM=(); if command -v systemd-run >/dev/null && [ "$(id -u)" = 0 ]; then
@@ -39,20 +77,15 @@ fi
 timeout --kill-after=60 75m flock -w 300 -E 75 /var/lock/zecbot-browser.lock \
   "${MEM[@]}" nice -n 10 ionice -c3 xvfb-run -a -s "-screen 0 1280x900x24" node "$APP/crawl.ts"
 rc=$?
-if [ $rc -eq 75 ]; then note "skip: zecbot browser lock busy"; status skipped browser_lock_busy; exit 0; fi
+if [ $rc -eq 75 ]; then note "skip: zecbot browser lock busy"; status crawl skipped 75 browser_lock_busy; exit 0; fi
 note "crawl phase exit=$rc"
-if [ "$rc" -ne 0 ]; then status not_published "crawl_exit_$rc"; exit "$rc"; fi
-if [ -f "$ZARI_HOME/state/STOP" ]; then status not_published stop_file; exit 1; fi
+if [ "$rc" -ne 0 ]; then status crawl not_published "$rc" "crawl_exit_$rc"; exit "$rc"; fi
+if [ -f "$ZARI_HOME/state/STOP" ]; then status crawl not_published 1 stop_file; exit 1; fi
 LEFT=$(( 90*60 - ($(date +%s) - START) - 30 ))
 [ $LEFT -lt 120 ] && LEFT=120
+status publish running
 timeout --kill-after=30 ${LEFT}s nice -n 10 node "$APP/publish.ts" "$@"
 rc=$?
 note "publish phase exit=$rc duration=$(( $(date +%s) - START ))s"
-if [ "$rc" -gt 1 ] && [ -e "$ZARI_HOME/publish-pending.json" ]; then
-  status verification_pending "publish_exit_$rc"
-fi
-python3 - "$ZARI_HOME/status.json" "$(( $(date +%s) - START ))" <<'PY' 2>/dev/null
-import json,sys
-p=sys.argv[1]; s=json.load(open(p)); s['durationSec']=int(sys.argv[2]); json.dump(s,open(p,'w'),ensure_ascii=False,indent=1)
-PY
-exit $rc
+status publish finish "$rc"
+exit "$rc"
