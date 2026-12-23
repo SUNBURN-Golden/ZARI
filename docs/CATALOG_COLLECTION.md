@@ -1,6 +1,14 @@
 # 치수 수집 봇 런북
 
-결정 기록은 [SP-z-catalog-crawler](adr/SP-z-catalog-crawler.md)이다. 이 문서는 사용자가 직접 설치·실행하는 방법이다. CI와 이 저장소의 어떤 시험도 이 절차를 실행하지 않는다(실제 Chrome·실제 사이트·실제 R2는 **미검증**).
+## 현재 구현 범위
+
+- **웹 앱**은 판매처를 크롤링하지 않는다. `#/catalog`에서는 파일을 가져오고, `#/space-fit`에서는 빌드 시 `VITE_ZARI_CATALOG_R2_BASE`로 지정한 공개 R2의 v1 번들을 읽는다. 자료 갱신에 실패하면 같은 출처의 캐시를 재검증해 사용할 수 있다.
+- **다이소 서버 수집기**(PR #139·#142·#144)는 [서버 런북](../tools/catalog-crawler-server/README.md)의 `run-pipeline.sh`로 실행한다. 상세 이미지에서 OCR로 치수·묶음 근거를 찾고 Rust로 번들을 검증한다. 수집 중 STOP이나 차단이 발생하면 게시하지 않는다. R2의 `latest.json` 갱신 결과가 불명확하면 `verification_pending`으로 기록하고 `publish-pending.json`이 남아 있는 동안 후속 게시를 막는다.
+  - **치수 변경 감지**(PR #144, FIX-13) — 상품명·페이지 본문 해시나 추출 규칙 버전이 바뀌면 상세 재수집 대상으로 삼는다. 원격 이미지만 바뀐 경우는 감지하지 못한다. OCR 후보와 공개 치수가 다르면 공개 값을 유지한다. `status.json`의 `dimensionReview`에서 상품 번호를 찾고 `dimension-review.json`에서 상품별 최신 충돌을 수동으로 검토한다.
+  - **실행 상태**(FIX-14) — 단계마다 `status.json`을 원자적으로 교체한다. `runId`로 실행을 구분하고 `stage`와 `exitCode`(진행 중에는 `null`)로 진행 상황을 확인한다. 같은 실행 ID로 수집에 성공한 `crawl-result.json`만 게시에 사용한다.
+- **Chrome 확장 봇**은 [설계 결정](adr/SP-z-catalog-crawler.md)에 따른 별도 도구다. 아래 1–9절은 전용 프로필과 native host를 사용하는 이 봇의 절차다.
+
+현재 서버 가동 여부, 판매처별 접근 가능 여부와 공개 R2 내용은 미확인이다. 과거 관찰은 문서 끝에 정리했다.
 
 ## 먼저 알아야 할 것
 
@@ -47,7 +55,7 @@ node tools/catalog-crawler-bot/cli.ts seed list
 node tools/catalog-crawler-bot/cli.ts seed remove <주소>
 ```
 
-허용 호스트(`ohou.se`, `store.ohou.se`, `www.29cm.co.kr`, `www.ikea.com/kr/`)의 https 주소만 받는다. 검색·필터·정렬 주소와 29cm의 `/my-page/`·`/order/` 등은 받지 않는다.
+[허용 목록](../tools/catalog-extension/lib/sites.js)에 있는 오늘의집·29CM·IKEA·무인양품·다이소몰의 지정 경로만 HTTPS로 받는다. 검색·필터·정렬 주소와 29cm의 `/my-page/`·`/order/` 등은 받지 않는다.
 
 상태 디렉터리: `~/.local/state/zari-catalog-crawler/`(또는 `ZARI_CRAWLER_STATE_DIR`). 권한 0700. `config.json`을 만들면 기본값을 바꾼다. 모든 값은 하드 한도 안으로 잘린다.
 
@@ -100,8 +108,8 @@ WantedBy=timers.target
 ## 5. 멈추기와 차단 대응
 
 - **킬 스위치.** `cli.ts stop`이 `STOP` 파일을 만든다. 실행 중이면 다음 작업 전에 멈추고, 파일이 있는 동안 `run`은 시작하지 않는다. 지우기: `cli.ts stop --clear`. 파일을 직접 만들거나 지워도 같다. Chrome 창을 닫아도 끝난다.
-- **차단 신호**(로그인 요구, CAPTCHA, 차단 문구, HTTP 403/429)가 오면 그 호스트는 즉시 멈추고 쿨다운이 영속된다(6시간, 연속이면 2배). 쿨다운 동안은 한 건도 보내지 않는다. 쿨다운 뒤 첫 시도가 또 차단되면 호스트는 **비활성**이 되어 사람이 `resume-host`를 하기 전까지 시도하지 않는다.
-- 차단을 받으면: 상태(`status`)와 로그(`run.log`)를 보고, 사이트를 사용자 Chrome에서 직접 열어 사람이 보는 화면이 정상인지 확인하고, 간격을 늘리고 상한을 낮춘 뒤 `cli.ts resume-host <ohou|29cm|ikea>`로 재개한다(robots.txt도 다시 읽는다). 반복되면 그 사이트의 시드를 지우고 수집을 멈추는 것이 맞다.
+- **차단 신호**(로그인 요구, CAPTCHA, 차단 문구, HTTP 403/429)가 오면 그 호스트는 즉시 멈추고 쿨다운이 영속된다(6시간, 연속이면 2배). 첫 차단부터 호스트가 비활성화되며 쿨다운이 끝나도 자동 재개하지 않는다.
+- 차단을 받으면: 상태(`status`)와 로그(`run.log`)를 보고, 사이트를 사용자 Chrome에서 직접 열어 사람이 보는 화면이 정상인지 확인하고, 간격을 늘리고 상한을 낮춘 뒤 `cli.ts resume-host <ohou|29cm|ikea|muji|daiso>`로 재개한다(robots.txt도 다시 읽는다). 반복되면 그 사이트의 시드를 지우고 수집을 멈추는 것이 맞다.
 - 로그에는 주소·건수·결과 코드만 남는다. 쿠키·토큰·비밀은 읽지도 쓰지도 않는다.
 
 ## 6. 수동 담기 (선택)
@@ -147,7 +155,7 @@ node tools/catalog-crawler-bot/cli.ts publish --yes   # R2가 설정된 경우�
 ## 8. 출처 제거
 
 ```
-node tools/catalog-crawler-bot/cli.ts remove-source <ohou|29cm|ikea>
+node tools/catalog-crawler-bot/cli.ts remove-source <ohou|29cm|ikea|muji|daiso>
 node tools/catalog-crawler-bot/cli.ts publish --yes
 ```
 
@@ -155,43 +163,18 @@ node tools/catalog-crawler-bot/cli.ts publish --yes
 
 ## 9. 앱에서 쓰기
 
-`#/catalog` → "치수 번들 가져오기" → `bundle.json` 선택 → 검토 결과 확인 → "이 번들을 카탈로그로 저장". 오프라인에서도 된다. 저장된 카탈로그는 프로젝트의 "카탈로그 선택"에 "수집·치수만·미확인"으로 나타난다. 저장소 URL에서 직접 읽는 길은 이 빌드에서 꺼져 있다(ADR "저장소 읽기").
+`#/catalog` → "치수 번들 가져오기" → `bundle.json` 선택 → 검토 결과 확인 → "이 번들을 카탈로그로 저장". 오프라인에서도 된다. 저장된 카탈로그는 프로젝트의 "카탈로그 선택"에 "수집·치수만·미확인"으로 나타난다. Space Fit의 R2 읽기 설정은 위의 웹 앱 설명을 참고한다.
 
 ## 한계 (미검증 포함)
 
-- 세 사이트의 실제 페이지 구조에 맞는지는 **확인하지 않았다**. 파서·URL 패턴은 합성 fixture로만 시험했다. 첫 실행 전에 한 페이지씩 사용자 Chrome에서 확인하라.
-- 실제 Chrome 구동, native messaging 연결, `--load-extension`, 실제 R2는 이 저장소의 시험이 닿지 못한다.
+- 합성 fixture 시험만으로 실제 페이지 구조, Chrome과 native host 연결, 실서비스 R2 접근 여부를 보장할 수 없다.
 - 수집한 변형은 "내 보유 수납함으로 복사"로 등록할 수 있다. 복사본은 카탈로그 근거(evidence) id를 들고 오지 않는다 — 출처 연결은 옵션 참조(`variantRef`)가 다이제스트 고정 스냅샷으로 유지한다. 내경·지지면은 항상 미확인이므로 물건을 안에 담는 지지면 결속 배치는 잠정(provisional) 배치로만 되고, 계산은 알 수 없음으로 남는다.
 - 내경은 항상 알 수 없다. 외경만으로는 물건이 들어가는지 계산할 수 없고, 계산은 알 수 없음으로 남는다.
 - 옵션 이름은 한글이면 해시 토큰이 id가 되고 이름은 항목 `name`의 괄호에만 남는다.
 
-## Space Fit MVP source observations — 2026-11-05
+무인양품·다이소 확장 파서 시험은 `tests/fixtures/catalog-collection/{muji,daiso}`의 합성 자료를 쓴다. 포장·내경을 외경으로 쓰지 않으며 다이소의 `pdNo`는 상품 식별에 사용한다.
 
-Official host verification used the web, before changing the allowlist:
-- https://www.muji.com/kr/ and https://www.mujikorea.net/ redirect to
-  https://mujikorea.co.kr/. Only `mujikorea.co.kr` is added; legacy aliases,
-  asset hosts and wildcard subdomains are excluded. Storage listing observed:
-  `/products/category/24`. Product path fixtures are synthetic, not live evidence.
-- https://www.daiso.co.kr/ links to `https://www.daisomall.co.kr/`.
-  The mall returned HTTP 403; investigation stopped without bypass or retry.
-- MUJI robots could not be read using the web tool. Collection remains blocked
-  (`robots_unverified`); Daiso remains blocked (`observed_http_403`). The bot
-  initializes these sources disabled. `resume-host` requires operator review,
-  then a fresh readable/allowing robots response before any product request.
-
-The extension supports short text specification rows for MUJI/Daiso. Handwritten
-fixtures in `tests/fixtures/catalog-collection/{muji,daiso}` are synthetic and
-contain no images. Explicit outer W/D/H and option boundaries are required;
-packaging/inner sizes cannot become outer sizes. Every observation stays
-`unconfirmed`. Daiso's `pdNo` query is retained as product identity.
-
-Any block now persists until explicit operator resume, even after cooldown.
-Navigation failures become terminal queue entries. There is no automatic retry.
-Actual two-source collection, dimensions verification and R2 publication have
-**not** been performed; these observations are not collection permission or
-end-to-end product qualification.
-
-### Server-only DeepSeek fallback
+## Chrome 확장 봇의 서버용 DeepSeek fallback
 
 `tools/catalog-crawler-bot/deepseek.ts` is called by the existing bot after rule
 extraction, for MUJI/Daiso short specification text only. `DEEPSEEK_API_KEY` is
@@ -216,5 +199,11 @@ before HTTP, accounts reported usage, and closes the cap on unknown usage.
 Failures keep their reservation. Calls are sequential; the cache (including
 failures) is bounded to 1,000 entries and lasts for one run. Durable daily/monthly
 accounting and cross-run AI cache are not implemented. Do not describe this
-option as a durable account-wide spend limit. No live paid API call was made
-for implementation tests; every HTTP call in tests is mocked.
+option as a durable account-wide spend limit. The adapter unit tests mock HTTP.
+
+## 시점별 기록
+
+- **2026-11-05 초기 조사** — 무인양품 한국 공식 경로는 `mujikorea.co.kr/products/category/24`로 확인했으나 당시 웹 도구로 robots.txt를 읽지 못했다. 다이소몰(`www.daisomall.co.kr`)은 HTTP 403으로 중단했다. 당시의 `robots_unverified`·`observed_http_403`은 해당 조사 결과다.
+- **2026-11-05 후속 수집** — 승인된 Chrome 시험에서는 다이소몰 robots 응답이 200이었지만 상품 링크를 찾지 못했다. 무인양품 9개(모두 `unconfirmed`), 다이소 0개로 만든 번들 `b-cece21958d57f694`를 R2에 게시하고 공개 응답과 로컬 바이트 일치를 확인했다.
+- **2026-11-06** — 다이소몰 재개 시험에서 robots 요청이 403으로 판정돼 상품 페이지 방문 없이 중단했다.
+- **2026-11-11** — Space Fit 화면 시험에 당시 실번들 38개 상품을 사용했다. 상품 수와 화면에 표시되는 배치 수는 다르다. 자세한 시험 조건은 [구현 기록](IMPLEMENTATION_STATUS.md)을 참고한다.

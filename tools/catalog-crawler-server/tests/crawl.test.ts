@@ -25,6 +25,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   home = mkdtempSync(join(tmpdir(), 'zari-crawl-'));
   vi.stubEnv('ZARI_HOME', home);
+  vi.stubEnv('ZARI_RUN_ID', 'crawl-test');
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(process, 'exit').mockImplementation((code) => { throw new Error(`exit ${code}`); });
   paths = statePaths(join(home, 'state'));
@@ -51,7 +52,7 @@ async function crawl(reason: string) {
 }
 
 it.each(['stop_file', 'chrome_closed', 'extension_missing'])('skips detail collection after %s', async (reason) => {
-  expect(await crawl(reason)).toMatchObject({ reason });
+  expect(await crawl(reason)).toMatchObject({ runId: 'crawl-test', stage: 'crawl', exitCode: 0, reason });
   expect(mocks.loadLive).not.toHaveBeenCalled();
   expect(mocks.goto).not.toHaveBeenCalled();
 });
@@ -65,4 +66,12 @@ it('records STOP during a detail page and starts no OCR or further navigation', 
   expect(mocks.close).toHaveBeenCalledOnce();
   expect(mocks.goto).toHaveBeenCalledOnce();
   expect(mocks.execFileSync).not.toHaveBeenCalled();
+});
+
+it('records a nonzero exit for an interrupted scheduler', async () => {
+  mocks.runCrawl.mockRejectedValueOnce(new Error('interrupted'));
+  await expect(import('../crawl.ts')).rejects.toThrow('exit 1');
+  expect(JSON.parse(readFileSync(join(home, 'crawl-result.json'), 'utf8'))).toMatchObject({
+    runId: 'crawl-test', stage: 'crawl', exitCode: 1, reason: 'error:interrupted',
+  });
 });
