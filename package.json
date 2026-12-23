@@ -17,7 +17,7 @@
     "contracts:check": "node scripts/contracts.mjs check",
     "typecheck": "tsc --noEmit",
     "lint": "eslint apps/web/src apps/web/tests tools/catalog-crawler-bot tools/catalog-crawler-server",
-    "test": "vitest run",
+    "test": "node --test scripts/docs-status.test.mjs && vitest run",
     "build": "npm run wasm:build && vite build",
     "test:build": "npm run wasm:build && vite build --mode test",
     "test:browser": "npm run test:build && playwright test --grep-invert \"@parity|@capture|@bench\"",

@@ -3,7 +3,9 @@
 ## 현재 구현 범위
 
 - **웹 앱**은 판매처를 크롤링하지 않는다. `#/catalog`에서는 파일을 가져오고, `#/space-fit`에서는 빌드 시 `VITE_ZARI_CATALOG_R2_BASE`로 지정한 공개 R2의 v1 번들을 읽는다. 자료 갱신에 실패하면 같은 출처의 캐시를 재검증해 사용할 수 있다.
-- **다이소 서버 수집기**(PR #139·#142)는 [서버 런북](../tools/catalog-crawler-server/README.md)의 `run-pipeline.sh`로 실행한다. 상세 이미지에서 OCR로 치수·묶음 근거를 찾고 Rust로 번들을 검증한다. 수집 중 STOP이나 차단이 발생하면 게시하지 않는다. R2의 `latest.json` 갱신 결과가 불명확하면 `verification_pending`으로 기록하고 `publish-pending.json`이 남아 있는 동안 후속 게시를 막는다.
+- **다이소 서버 수집기**(PR #139·#142·#144)는 [서버 런북](../tools/catalog-crawler-server/README.md)의 `run-pipeline.sh`로 실행한다. 상세 이미지에서 OCR로 치수·묶음 근거를 찾고 Rust로 번들을 검증한다. 수집 중 STOP이나 차단이 발생하면 게시하지 않는다. R2의 `latest.json` 갱신 결과가 불명확하면 `verification_pending`으로 기록하고 `publish-pending.json`이 남아 있는 동안 후속 게시를 막는다.
+  - **치수 변경 감지**(PR #144, FIX-13) — 상품명·페이지 본문 해시나 추출 규칙 버전이 바뀌면 상세 재수집 대상으로 삼는다. 원격 이미지만 바뀐 경우는 감지하지 못한다. OCR 후보와 공개 치수가 다르면 공개 값을 유지한다. `status.json`의 `dimensionReview`에서 상품 번호를 찾고 `dimension-review.json`에서 상품별 최신 충돌을 수동으로 검토한다.
+  - **실행 상태**(FIX-14) — 단계마다 `status.json`을 원자적으로 교체한다. `runId`로 실행을 구분하고 `stage`와 `exitCode`(진행 중에는 `null`)로 진행 상황을 확인한다. 같은 실행 ID로 수집에 성공한 `crawl-result.json`만 게시에 사용한다.
 - **Chrome 확장 봇**은 [설계 결정](adr/SP-z-catalog-crawler.md)에 따른 별도 도구다. 아래 1–9절은 전용 프로필과 native host를 사용하는 이 봇의 절차다.
 
 현재 서버 가동 여부, 판매처별 접근 가능 여부와 공개 R2 내용은 미확인이다. 과거 관찰은 문서 끝에 정리했다.

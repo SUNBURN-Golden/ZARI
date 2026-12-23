@@ -4,6 +4,9 @@ export function normalCrawlEnd(reason: string): boolean {
 }
 
 interface CrawlResult {
+  runId: string;
+  stage: 'crawl';
+  exitCode: 0;
   reason: string;
   pages: number;
   errors: number;
@@ -16,7 +19,8 @@ const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) &
 export function isCrawlResult(value: unknown): value is CrawlResult {
   if (!value || typeof value !== 'object') return false;
   const result = value as Partial<CrawlResult>;
-  return typeof result.reason === 'string' && count(result.pages) && count(result.errors)
+  return typeof result.runId === 'string' && !!result.runId && result.stage === 'crawl' && result.exitCode === 0
+    && typeof result.reason === 'string' && count(result.pages) && count(result.errors)
     && Array.isArray(result.blocked) && result.blocked.every((host) => typeof host === 'string')
     && (result.detail === undefined || typeof result.detail?.stop === 'string');
 }

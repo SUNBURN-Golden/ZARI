@@ -2,12 +2,13 @@
 // inside the shared zecbot browser lock). Two steps, one Chrome:
 //  1. The repo's crawl scheduler (robots.txt, Crawl-delay >= 30 s, daily cap,
 //     block detection with cooldown) driven through the same extension runner.
-//  2. Detail pages for Daiso items still lacking size or pack evidence: the
+//  2. Detail pages for missing or changed Daiso evidence: the
 //     page's own selPdDtlDesc text and, for size, its detail images OCR'd with
 //     tesseract. Images go to a temp dir and are deleted right after reading;
 //     only the OCR text is kept.
 // Default UA, no proxy, no login, images/media/fonts aborted in the browser.
 // Any block signal stops the run; the publish step then refuses to publish.
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
@@ -23,7 +24,7 @@ import { handleJob } from '../catalog-extension/lib/runner.js';
 import { collectPage, collectRobots } from '../catalog-extension/lib/collector.js';
 import { home, loadLive, loadPipelineConfig } from './config.ts';
 import { normalCrawlEnd } from './control.ts';
-import { pendingDetails, readImages, withImageDir } from './detail.ts';
+import { extractionVersion, pendingDetails, readImages, withImageDir } from './detail.ts';
 
 const HOME = home();
 const started = Date.now();
@@ -35,7 +36,11 @@ const DETAIL = join(HOME, 'detail');
 for (const d of [RAW, DETAIL]) mkdirSync(d, { recursive: true });
 const log = (line: string) => { appendLog(paths, line); console.log(line); };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const result = { startedAt: new Date(started).toISOString(), endedAt: '', reason: '', pages: 0, itemsStored: 0, queued: 0, blocked: [] as string[], errors: 0, detail: { todo: 0, visited: 0, ocrItems: 0, images: 0, stop: '', reprocess: [] as string[] }, peakMemMB: 0 };
+const result = {
+  runId: process.env.ZARI_RUN_ID || randomUUID(), stage: 'crawl', exitCode: 0,
+  startedAt: new Date(started).toISOString(), endedAt: '', reason: '', pages: 0, itemsStored: 0, queued: 0, blocked: [] as string[], errors: 0,
+  detail: { todo: 0, visited: 0, ocrItems: 0, images: 0, stop: '', reprocess: [] as string[] }, peakMemMB: 0,
+};
 
 function stopForFile(): boolean {
   if (result.reason !== 'stop_file' && !stopRequested(paths)) return false;
@@ -103,7 +108,7 @@ async function collect(url: string, kind: string) {
       const id = (new URL(url).searchParams.get('pdNo') ?? '').replace(/\D/g, '');
       const rest = { ...snap };
       delete rest.links;
-      if (id) writeFileSync(join(RAW, `${id}.json`), JSON.stringify(rest));
+      if (id) writeJsonAtomic(join(RAW, `${id}.json`), rest);
     }
     return snap;
   } finally { await page.close().catch(() => {}); }
@@ -133,6 +138,7 @@ try {
   Object.assign(result, { reason: s.reason, pages: s.pages, itemsStored: s.itemsStored, queued: s.queued, blocked: [...s.blocked] });
   if (!stopForFile() && normalCrawlEnd(s.reason) && !s.blocked.length) await withImageDir(detailPhase);
 } catch (e) {
+  result.exitCode = 1;
   result.reason = `error:${String(e instanceof Error ? e.message : e).slice(0, 120)}`;
 } finally {
   sock.destroy();
@@ -142,12 +148,12 @@ try {
   stopForFile();
   saveResult();
 }
-process.exit(0);
+process.exit(result.exitCode);
 
 function saveResult() {
   result.endedAt = new Date().toISOString();
   result.peakMemMB = peakMemMB();
-  writeFileSync(join(HOME, 'crawl-result.json'), JSON.stringify(result, null, 1));
+  writeJsonAtomic(join(HOME, 'crawl-result.json'), result);
   log(`${result.endedAt} crawl-phase ${JSON.stringify(result)}`);
 }
 
@@ -167,7 +173,7 @@ async function detailPhase(dir: string): Promise<void> {
   result.detail.todo = todo.length;
   result.detail.reprocess = todo.filter((entry) => entry.lastAttempt).map((entry) => entry.pd);
   const host = 'www.daisomall.co.kr';
-  for (const { pd, needOcr } of todo.slice(0, cfg.detailPerRun)) {
+  for (const { pd, needOcr, sourceHash } of todo.slice(0, cfg.detailPerRun)) {
     if (detailStopped()) return;
     const st = loadStore(paths);
     const h = st.hosts[host];
@@ -231,7 +237,7 @@ async function detailPhase(dir: string): Promise<void> {
     const images = await readImages({ dir, images: imgs, needOcr, deadline, stopFile: paths.stop, stopped: detailStopped });
     result.detail.images += images.imagesRead;
     if (images.ocrDone) result.detail.ocrItems += 1;
-    writeJsonAtomic(join(DETAIL, `${pd}.json`), { pd, at: new Date().toISOString(), status, vsip: d.vsipPdDtl ?? null, snips, ...images });
+    writeJsonAtomic(join(DETAIL, `${pd}.json`), { pd, sourceHash, extractionVersion, at: new Date().toISOString(), status, vsip: d.vsipPdDtl ?? null, snips, ...images });
     result.detail.reprocess = result.detail.reprocess.filter((id) => id !== pd);
     if (needOcr && !images.ocrDone) result.detail.reprocess.push(pd);
     if (detailStopped()) return;
